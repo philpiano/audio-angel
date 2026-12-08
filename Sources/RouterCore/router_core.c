@@ -399,7 +399,13 @@ uint32_t ar_engine_take_output_zero_run(ar_engine *e, int out) {
 int ar_engine_master(ar_engine *e) { return atomic_load(&e->master); }
 uint64_t ar_engine_master_switches(ar_engine *e) { return atomic_load(&e->switches); }
 
-void ar_engine_take_device_stats(ar_engine *e, int dev, ar_device_stats *o) {
+double ar_engine_device_ms_since_callback(ar_engine *e, int dev) {
+    if (!valid_dev(dev)) return -1.0;
+    const uint64_t last = atomic_load(&e->dev[dev].last_ns), now = ar_host_now_ns();
+    return last == 0 ? -1.0 : (now > last ? (double)(now - last) / 1e6 : 0.0);
+}
+
+static void device_stats(ar_engine *e, int dev, ar_device_stats *o, bool take) {
     memset(o, 0, sizeof *o);
     if (!valid_dev(dev)) return;
     ar_dev *dv = &e->dev[dev];
@@ -408,16 +414,18 @@ void ar_engine_take_device_stats(ar_engine *e, int dev, ar_device_stats *o) {
     o->can_be_master = atomic_load(&dv->eligible);
     o->callbacks = atomic_load(&dv->callbacks);
     o->stalls = atomic_load(&dv->stalls);
-    o->max_gap_ms = (double)atomic_exchange(&dv->max_gap_ns, 0) / 1e6;
-    const uint64_t last = atomic_load(&dv->last_ns), now = ar_host_now_ns();
-    o->ms_since_callback = last == 0 ? -1.0 : (now > last ? (double)(now - last) / 1e6 : 0.0);
-    // The port pointers only change while the device is inactive; reading their
-    // stats is lock-free and safe as long as the engine isn't being destroyed.
+    o->max_gap_ms = (double)(take ? atomic_exchange(&dv->max_gap_ns, 0) : atomic_load(&dv->max_gap_ns)) / 1e6;
+    o->ms_since_callback = ar_engine_device_ms_since_callback(e, dev);
+    // Port pointers change in attach and prepare, so stats must be read on the
+    // same thread that calls those (the app's engine queue), never concurrently.
     o->has_input = dv->in_port != NULL;
     o->has_output = dv->out_port != NULL;
-    if (dv->in_port) ar_port_take_stats(dv->in_port, &o->input);
-    if (dv->out_port) ar_port_take_stats(dv->out_port, &o->output);
+    if (dv->in_port) (take ? ar_port_take_stats : ar_port_peek_stats)(dv->in_port, &o->input);
+    if (dv->out_port) (take ? ar_port_take_stats : ar_port_peek_stats)(dv->out_port, &o->output);
 }
+
+void ar_engine_take_device_stats(ar_engine *e, int dev, ar_device_stats *o) { device_stats(e, dev, o, true); }
+void ar_engine_peek_device_stats(ar_engine *e, int dev, ar_device_stats *o) { device_stats(e, dev, o, false); }
 
 // Each device's audio thread is the only writer of its own queue.
 static void push_event(ar_dev *dv, uint32_t kind, int from, int to, double ms, uint64_t t) {

@@ -332,9 +332,10 @@ enum DiagnosticInfo {
 
 // MARK: - Heartbeat
 
-/// Every two seconds: is audio flowing on time, how loud is each strip, and has
-/// any strip gone to exact digital silence? This is what shows, after the fact,
-/// whether a gap was the whole engine stopping or one device going quiet.
+/// Every two seconds: is audio flowing on time, how loud is each strip, has any
+/// strip gone to exact digital silence, and how is each device's clock being
+/// tracked? This is what shows, after the fact, whether a gap was the whole
+/// engine stopping or one device going quiet.
 final class DiagnosticHeartbeat {
     static let interval: TimeInterval = 2
 
@@ -407,6 +408,14 @@ final class DiagnosticHeartbeat {
                 ]
             }
         }
-        DiagnosticLog.shared.event("heartbeat", fields)
+        // Per device: is its clock calling back on time, and for every device that
+        // isn't running the mix, how its ports are tracking it (fill level against
+        // target, ppm of correction, any underruns). Read on the engine's queue.
+        let beat = fields
+        engine.takeDeviceStats { devices in
+            var f = beat
+            f["devices"] = devices
+            DiagnosticLog.shared.event("heartbeat", f)
+        }
     }
 }

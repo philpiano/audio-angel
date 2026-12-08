@@ -382,7 +382,12 @@ bool ar_port_read(ar_port *p, float *const *dst, const uint32_t *stride, uint32_
     return all;
 }
 
-void ar_port_take_stats(ar_port *p, ar_port_stats *o) {
+static void stats(ar_port *p, ar_port_stats *o, bool take);
+
+void ar_port_take_stats(ar_port *p, ar_port_stats *o) { stats(p, o, true); }
+void ar_port_peek_stats(ar_port *p, ar_port_stats *o) { stats(p, o, false); }
+
+static void stats(ar_port *p, ar_port_stats *o, bool take) {
     memset(o, 0, sizeof *o);
     if (!p) return;
     o->underruns = atomic_load_explicit(&p->underruns, RLX);
@@ -394,6 +399,6 @@ void ar_port_take_stats(ar_port *p, ar_port_stats *o) {
     o->correction_ppm = ld_d(&p->s_corr);
     o->fill_ms = ld_d(&p->s_fill);
     o->target_ms = ld_d(&p->s_target);
-    o->min_headroom_ms = xchg_d(&p->s_min_head, -1.0);
+    o->min_headroom_ms = take ? xchg_d(&p->s_min_head, -1.0) : ld_d(&p->s_min_head);
     o->state = atomic_load_explicit(&p->s_state, RLX);
 }

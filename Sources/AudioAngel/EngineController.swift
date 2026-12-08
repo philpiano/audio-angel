@@ -11,12 +11,15 @@ struct EngineStatus: Equatable {
     var bufferFrames = 0
     var inputLatencyMs: Double = 0
     var outputLatencyMs: Double = 0
+    /// The device whose clock is running the mix right now.
     var clockDeviceName = ""
     var devicesInUse: [String] = []
     /// Needs the user: a device missing, one that couldn't be set up.
     var warnings: [String] = []
-    /// Worth knowing, needs nothing: e.g. a device converted from its only rate.
+    /// Worth knowing, needs nothing: e.g. a device resampled from its only rate.
     var notes: [String] = []
+    /// Device name for each engine device number, for the diagnostic log.
+    var engineDevices: [String] = []
 }
 
 private func khz(_ rate: Double) -> String {
@@ -25,24 +28,55 @@ private func khz(_ rate: Double) -> String {
 
 private let log = DiagnosticLog.shared
 
-/// Owns the private aggregate device and the C engine running on it.
+/// Remembers which devices have let the mix down (stalled while running it, or
+/// vanished), so Auto stops trusting them with the clock. Old trouble fades:
+/// every launch halves it.
+private enum ClockHealth {
+    static let key = "clockTrouble"
+
+    static func load() -> [String: Double] {
+        UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    }
+
+    static func bump(_ uid: String, by amount: Double) {
+        var h = load()
+        h[uid, default: 0] += amount
+        UserDefaults.standard.set(h, forKey: key)
+    }
+
+    static func age() {
+        let h = load().mapValues { $0 / 2 }.filter { $0.value >= 0.25 }
+        UserDefaults.standard.set(h, forKey: key)
+    }
+}
+
+/// Runs the C engine on the devices in use: one IOProc per device, each on its
+/// own clock, joined by resampling ports (see RouterCore.h).
 ///
 /// Everything here runs on one serial queue (`hal`), so Core Audio calls never
-/// race each other and never block the UI. The design goal is that it heals on
-/// its own: devices coming and going, sample-rate changes, sleep/wake and a
-/// stalled audio thread all end in an automatic rebuild.
+/// race each other and never block the UI. Normal events never restart the whole
+/// engine: a device that goes away, comes back, changes rate or goes quiet is
+/// detached or re-attached on its own while the rest keep playing, and if the
+/// device running the mix stalls, the engine itself hands the mix to another.
+/// Only settings changes (different devices, channels, rate or buffer) rebuild.
 ///
-/// Every decision to stop the audio is written to the diagnostic log with what
-/// triggered it, and every restart logs how long the audio was actually silent.
+/// Every decision is written to the diagnostic log with what triggered it.
 final class EngineController {
+    /// Versions up to 1.1 built a private aggregate device with UIDs under this
+    /// prefix. None are made any more; the prefix keeps leftovers out of lists.
     static let aggregateUIDPrefix = "com.philipwarda.audioangel.engine"
     static let maxInputs = Int(AR_MAX_INPUTS)
     static let maxOutputs = Int(AR_MAX_OUTPUTS)
+    static let maxDevices = Int(AR_MAX_DEVICES)
+    /// A device silent this long while the rest play is restarted on its own.
+    static let deviceSilentRestart: TimeInterval = 2
 
     let core: OpaquePointer
 
     /// All callbacks are delivered on the main queue.
     var onStatus: ((EngineStatus) -> Void)?
+    /// Something audible went wrong: a device overload, a channel that ran dry,
+    /// or the clock moving to another device.
     var onOverload: (() -> Void)?
     var onSystemDevicesChanged: (() -> Void)?
 
@@ -85,19 +119,19 @@ final class EngineController {
         }
     }
 
-    /// The aggregate as built, and where each device's channels ended up in it.
+    /// The engine as built: which device has which engine number, and which are running.
     private struct Graph {
-        var aggregate: AudioObjectID
-        var order: [String]
-        var inOffsets: [String: Int]
-        var outOffsets: [String: Int]
-        var inCounts: [String: Int]
-        var outCounts: [String: Int]
-        var inLayout: [Int]
-        var outLayout: [Int]
-        var requestedRate: Double
-        var requestedBuffer: Int
-        var requestedClock: String?
+        var order: [String]                   // engine device number -> UID (every configured device)
+        var names: [String: String]
+        var attached: [String: AudioObjectID] // running now
+        var rates: [String: Double]           // the rate each was started at
+        var blocks: [String: Int]
+        var attachedAt: [String: Date]
+        var mixRate: Double
+        var otherWarnings: [String]
+        var notes: [String]
+
+        func index(_ uid: String) -> Int32? { order.firstIndex(of: uid).map { Int32($0) } }
     }
 
     private struct Listener {
@@ -108,13 +142,12 @@ final class EngineController {
 
     private var config: RouterConfig?
     private var graph: Graph?
-    private var aggregateID: AudioObjectID = 0
     private var builtTopology: Topology?
     private var builtSignature: [DeviceSignature] = []
     private var virtualUIDs: Set<String> = []
     private var rebuildItem: DispatchWorkItem?
     private var pendingReason: String?
-    private var deviceListeners: [Listener] = []
+    private var deviceListeners: [String: [Listener]] = [:]
     private var systemListeners: [Listener] = []
     private var watchdog: DispatchSourceTimer?
     private var lastCallbacks: UInt64 = 0
@@ -122,16 +155,17 @@ final class EngineController {
     private var failures = 0
     private var started = false
     /// Bumped on every teardown. Device notifications from an older build can
-    /// arrive late (destroying the old aggregate itself fires "not alive"); they
-    /// carry their generation and are ignored if it's stale.
+    /// arrive late; they carry their generation and are ignored if it's stale.
     private var generation = 0
-    /// When audio last (re)started; overloads just after it aren't counted.
-    private var runningSince = Date.distantPast
-    /// Mach time of the last callback before audio was stopped; 0 while audio flows.
+    /// Mach time of the last mix before audio was stopped; 0 while audio flows.
     private var silentSince: UInt64 = 0
     private var silenceReason = ""
     /// uid → name, to tell what appeared or vanished in a device-list change.
     private var knownDevices: [String: String] = [:]
+    /// Audible glitches already passed to onOverload (ports running dry or cut
+    /// back, clock moves), so each is counted once.
+    private var reportedGlitches: UInt64 = 0
+    private var lastDeviceRestart: [String: Date] = [:]
 
     private let statusLock = NSLock()
     private var statusSnapshot = EngineStatus()
@@ -142,8 +176,10 @@ final class EngineController {
             let snapshot = status
             statusLock.lock(); statusSnapshot = snapshot; statusLock.unlock()
             if snapshot.state != oldValue.state || snapshot.message != oldValue.message
-                || snapshot.warnings != oldValue.warnings || snapshot.notes != oldValue.notes {
+                || snapshot.warnings != oldValue.warnings || snapshot.notes != oldValue.notes
+                || snapshot.clockDeviceName != oldValue.clockDeviceName {
                 log.event("status", ["state": snapshot.state.rawValue, "message": snapshot.message,
+                                     "clock": snapshot.clockDeviceName,
                                      "warnings": snapshot.warnings, "notes": snapshot.notes])
             }
             DispatchQueue.main.async { self.onStatus?(snapshot) }
@@ -167,6 +203,7 @@ final class EngineController {
         hal.async {
             guard !self.started else { return }
             self.started = true
+            ClockHealth.age()
             self.knownDevices = Dictionary(AudioDeviceInfo.all().map { ($0.uid, $0.name) }, uniquingKeysWith: { a, _ in a })
             self.installSystemListeners()
             self.startWatchdog()
@@ -175,7 +212,7 @@ final class EngineController {
     }
 
     /// Call on every config change. Gain/mute/route edits apply instantly; changes
-    /// to which devices or channels are used trigger a remap or a rebuild.
+    /// to which devices, channels, rate, buffer or clock are used rebuild.
     func update(config newConfig: RouterConfig) {
         hal.async {
             self.config = newConfig
@@ -186,10 +223,8 @@ final class EngineController {
                 return
             }
             log.event("config_topology_changed", ["from": self.builtTopology?.logged ?? NSNull(), "to": topology.logged])
-            if !self.tryRemap() {
-                self.silenceRoutes()
-                self.scheduleRebuild(after: 0.25, reason: "settings changed which devices, channels, rate or buffer are used")
-            }
+            self.silenceRoutes()
+            self.scheduleRebuild(after: 0.25, reason: "settings changed which devices, channels, rate or buffer are used")
         }
     }
 
@@ -200,7 +235,7 @@ final class EngineController {
         }
     }
 
-    /// Stops audio and destroys the aggregate. Blocks until done.
+    /// Stops audio. Blocks until done.
     func shutdown() {
         hal.sync {
             log.event("engine_shutdown")
@@ -212,6 +247,15 @@ final class EngineController {
             self.systemListeners = []
             self.teardown(reason: "app quitting")
             self.status = EngineStatus(state: .stopped, message: "Stopped")
+        }
+    }
+
+    /// Each device's clock and port statistics since the last call, for the
+    /// diagnostic log. Delivered on the engine's queue (stats must be read there).
+    func takeDeviceStats(_ done: @escaping ([[String: Any]]) -> Void) {
+        hal.async {
+            guard let g = self.graph else { return done([]) }
+            done(g.order.enumerated().map { i, uid in self.deviceReport(Int32(i), uid, g) })
         }
     }
 
@@ -278,6 +322,20 @@ final class EngineController {
         return used
     }
 
+    /// Every device the settings mention, present or not, in slot order: each gets
+    /// an engine number, so one plugged in later can join without a rebuild.
+    private func configuredDevices(_ cfg: RouterConfig) -> [String] {
+        var uids: [String] = []
+        for slot in Array(cfg.inputs.prefix(Self.maxInputs)) + Array(cfg.outputs.prefix(Self.maxOutputs)) {
+            if let uid = slot.deviceUID, !uids.contains(uid) { uids.append(uid) }
+        }
+        return Array(uids.prefix(Self.maxDevices))
+    }
+
+    private func configuredName(_ uid: String, _ cfg: RouterConfig) -> String {
+        (cfg.inputs + cfg.outputs).first { $0.deviceUID == uid }?.deviceName ?? uid
+    }
+
     private func signature(_ cfg: RouterConfig, _ byUID: [String: AudioDeviceInfo]) -> [DeviceSignature] {
         let uids = Set((cfg.inputs + cfg.outputs).compactMap(\.deviceUID)).sorted()
         return uids.map { uid in
@@ -286,12 +344,63 @@ final class EngineController {
         }
     }
 
-    private func pickClock(_ cfg: RouterConfig, _ used: [String], _ byUID: [String: AudioDeviceInfo]) -> String {
-        if let chosen = cfg.clockDeviceUID, used.contains(chosen) { return chosen }
-        let devices = used.compactMap { byUID[$0] }
-        return (devices.first { $0.isExternalHardware }
-            ?? devices.first { !$0.isVirtual }
-            ?? devices[0]).uid
+    /// Who should run the mix, best first (rank 0). The engine only ever hands the
+    /// mix to a device running at the mix rate, and only when the current one
+    /// stalls; ranks decide who that is.
+    ///  * The device chosen in Settings, if any.
+    ///  * Interfaces (USB, Thunderbolt…): a real, steady crystal, and the lowest
+    ///    latency for the instruments and headphones plugged into them.
+    ///  * Built-in audio, then other kinds; virtual devices (BlackHole) after
+    ///    those: steady, but every real device would then be resampled.
+    ///  * Bluetooth and AirPlay last: they drop out.
+    ///  * Within each, a device that has recently stalled or vanished moves down.
+    private func clockRanks(_ cfg: RouterConfig, _ order: [String], _ byUID: [String: AudioDeviceInfo]) -> [String: Int] {
+        let trouble = ClockHealth.load()
+        func score(_ uid: String) -> Double {
+            if uid == cfg.clockDeviceUID { return -1000 }
+            guard let d = byUID[uid] else { return 1000 }
+            var s: Double
+            switch d.transport {
+            case kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeFireWire,
+                 kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypePCI: s = 0
+            case kAudioDeviceTransportTypeBuiltIn: s = 10
+            case kAudioDeviceTransportTypeVirtual: s = 30
+            case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                 kAudioDeviceTransportTypeAirPlay: s = 40
+            default: s = 20
+            }
+            return s + 4 * min(trouble[uid] ?? 0, 6)
+        }
+        let sorted = order.enumerated().sorted { (score($0.element), $0.offset) < (score($1.element), $1.offset) }
+        var ranks: [String: Int] = [:]
+        for (rank, item) in sorted.enumerated() { ranks[item.element] = rank }
+        return ranks
+    }
+
+    private func pushRanks() {
+        guard let g = graph, let cfg = config else { return }
+        let byUID = Dictionary(AudioDeviceInfo.all().map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
+        let ranks = clockRanks(cfg, g.order, byUID)
+        for (i, uid) in g.order.enumerated() { ar_engine_set_device_rank(core, Int32(i), Int32(ranks[uid] ?? i)) }
+        log.event("clock_ranks", ["ranks": g.order.map { uid -> [String: Any] in ["device": g.names[uid] ?? uid, "rank": ranks[uid] ?? -1] }])
+    }
+
+    @discardableResult
+    private func setBufferFrames(_ device: AudioObjectID, _ wanted: Int) -> Int {
+        let range = CA.get(device, CA.addr(kAudioDevicePropertyBufferFrameSizeRange), AudioValueRange())
+        var frames = Double(wanted)
+        if let range { frames = min(max(frames, range.mMinimum), range.mMaximum) }
+        CA.set(device, CA.addr(kAudioDevicePropertyBufferFrameSize), UInt32(frames))
+        return Int(CA.get(device, CA.addr(kAudioDevicePropertyBufferFrameSize), UInt32(0)) ?? UInt32(frames))
+    }
+
+    private func connectionWarnings(_ cfg: RouterConfig, running: Set<String>) -> [String] {
+        var warnings: [String] = []
+        for slot in cfg.inputs + cfg.outputs {
+            guard let uid = slot.deviceUID, !running.contains(uid) else { continue }
+            warnings.append("\(slot.name): \(slot.deviceName ?? "device") is not connected")
+        }
+        return warnings
     }
 
     private func rebuild(reason: String) {
@@ -309,209 +418,138 @@ final class EngineController {
         builtSignature = signature(cfg, byUID)
 
         var warnings: [String] = []
-        for slot in cfg.inputs + cfg.outputs {
-            guard let uid = slot.deviceUID else { continue }
-            if byUID[uid] == nil { warnings.append("\(slot.name): \(slot.deviceName ?? "device") is not connected") }
-        }
         if cfg.inputs.count > Self.maxInputs || cfg.outputs.count > Self.maxOutputs {
             warnings.append("Only the first \(Self.maxInputs) inputs and \(Self.maxOutputs) outputs are used")
         }
 
-        let used = usedDevices(cfg, byUID)
+        var used = usedDevices(cfg, byUID)
         guard !used.isEmpty else {
             log.event("rebuild_waiting", ["reason": "no assigned device is present"])
             status = EngineStatus(state: .waiting,
                                   message: cfg.inputs.isEmpty && cfg.outputs.isEmpty ? "Add an input and an output" : "Waiting for devices…",
-                                  warnings: warnings)
+                                  warnings: connectionWarnings(cfg, running: []) + warnings)
             return
         }
-        status = EngineStatus(state: .starting, message: "Starting…", warnings: warnings)
+        status = EngineStatus(state: .starting, message: "Starting…",
+                              warnings: connectionWarnings(cfg, running: Set(used)) + warnings)
 
-        let clock = pickClock(cfg, used, byUID)
+        // Each device runs at the configured rate if it can; any that can't (or
+        // that another app holds at a different rate) is resampled.
         var notes: [String] = []
+        var rates: [String: Double] = [:]
+        var blocks: [String: Int] = [:]
         for uid in used {
             guard let d = byUID[uid] else { continue }
             let before = CA.nominalRate(d.objectID)
             let ok = CA.setNominalRate(d.objectID, cfg.sampleRate)
             let supported = CA.supportsRate(d.objectID, cfg.sampleRate)
+            let rate = CA.nominalRate(d.objectID) ?? d.sampleRate
             log.event("set_device_rate", ["device": d.name, "uid": uid, "before": before ?? NSNull(),
-                                          "requested": cfg.sampleRate, "supported": supported, "ok": ok,
-                                          "after": CA.nominalRate(d.objectID) ?? NSNull()])
+                                          "requested": cfg.sampleRate, "supported": supported, "ok": ok, "after": rate])
             if !ok {
                 if supported {
-                    warnings.append("\(d.name) couldn't switch to \(khz(cfg.sampleRate)). Another app may be holding it.")
+                    warnings.append("\(d.name) couldn't switch to \(khz(cfg.sampleRate)). Another app may be holding it; Audio Angel resamples it meanwhile.")
                 } else {
-                    // The aggregate's drift compensation resamples it; this is fine.
-                    notes.append("\(d.name) only runs at \(khz(d.sampleRate)), so macOS converts it to \(khz(cfg.sampleRate)) on the way in. Nothing to fix.")
+                    notes.append("\(d.name) only runs at \(khz(rate)), so Audio Angel resamples it to \(khz(cfg.sampleRate)). Nothing to fix.")
                 }
             }
+            rates[uid] = rate
+            blocks[uid] = setBufferFrames(d.objectID, cfg.bufferFrames)
         }
 
-        let order = [clock] + used.filter { $0 != clock }
-        let subDevices: [[String: Any]] = order.map { uid in
-            [kAudioSubDeviceUIDKey: uid,
-             kAudioSubDeviceDriftCompensationKey: uid == clock ? 0 : 1]
+        // A device with a sample format we can't read stays silent; the rest still play.
+        let unreadable = used.filter { uid in byUID[uid].map { !streamsAreFloat32($0.objectID) } ?? true }
+        for uid in unreadable {
+            warnings.append("\(byUID[uid]?.name ?? uid) uses a sample format Audio Angel can't handle; its channels are silent")
         }
-        let description: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Audio Angel Engine",
-            kAudioAggregateDeviceUIDKey: "\(Self.aggregateUIDPrefix).\(UUID().uuidString)",
-            kAudioAggregateDeviceIsPrivateKey: 1,
-            kAudioAggregateDeviceIsStackedKey: 0,
-            kAudioAggregateDeviceMainSubDeviceKey: clock,
-            kAudioAggregateDeviceSubDeviceListKey: subDevices,
-        ]
-        var agg: AudioObjectID = 0
-        let createStatus = AudioHardwareCreateAggregateDevice(description as CFDictionary, &agg)
-        log.event("aggregate_created", ["status": Int(createStatus), "id": Int(agg),
-                                        "clock": byUID[clock]?.name ?? clock,
-                                        "sub_devices": order.map { uid -> [String: Any] in ["name": byUID[uid]?.name ?? uid, "uid": uid, "drift_compensation": uid != clock] }])
-        guard createStatus == noErr, agg != 0 else {
-            return fail("Couldn't create the routing device (error \(createStatus))", warnings, step: "create_aggregate")
-        }
-        aggregateID = agg
-
-        let expectedIn = order.reduce(0) { $0 + (byUID[$1]?.inputChannels ?? 0) }
-        let expectedOut = order.reduce(0) { $0 + (byUID[$1]?.outputChannels ?? 0) }
-        let waitBegan = mach_absolute_time()
-        let cameUp = waitForAggregate(agg, inputs: expectedIn, outputs: expectedOut, timeout: 3)
-        log.event("aggregate_ready", ["ok": cameUp, "waited_ms": DiagnosticLog.ms(mach_absolute_time() - waitBegan),
-                                      "expected_in": expectedIn, "expected_out": expectedOut,
-                                      "got_in": CA.streamLayout(agg, kAudioObjectPropertyScopeInput).reduce(0, +),
-                                      "got_out": CA.streamLayout(agg, kAudioObjectPropertyScopeOutput).reduce(0, +)])
-        guard cameUp else {
-            return fail("The routing device didn't come up — a device may be busy or unplugging", warnings, step: "wait_for_aggregate")
+        used.removeAll { unreadable.contains($0) }
+        guard !used.isEmpty else {
+            return fail("No device in use can be opened", warnings, step: "check_formats")
         }
 
-        CA.setNominalRate(agg, cfg.sampleRate)
-        let range = CA.get(agg, CA.addr(kAudioDevicePropertyBufferFrameSizeRange), AudioValueRange())
-        var frames = Double(cfg.bufferFrames)
-        if let range { frames = min(max(frames, range.mMinimum), range.mMaximum) }
-        CA.set(agg, CA.addr(kAudioDevicePropertyBufferFrameSize), UInt32(frames))
+        // The mix runs at the configured rate when any device does; otherwise at
+        // the rate the devices have.
+        let mixRate = used.contains { abs((rates[$0] ?? 0) - cfg.sampleRate) < 0.5 } ? cfg.sampleRate : (rates[used[0]] ?? cfg.sampleRate)
+        let order = configuredDevices(cfg)
+        let ranks = clockRanks(cfg, order, byUID)
 
-        guard streamsAreFloat32(agg) else {
-            return fail("A device uses a sample format Audio Angel can't handle", warnings, step: "check_formats")
+        ar_engine_clear_topology(core)
+        ar_engine_set_sample_rate(core, mixRate)
+        for (i, uid) in order.enumerated() {
+            let rank = Int32(ranks[uid] ?? i)
+            if used.contains(uid), let d = byUID[uid] {
+                ar_engine_set_device(core, Int32(i), d.objectID, rates[uid] ?? 0, UInt32(blocks[uid] ?? cfg.bufferFrames), rank)
+            } else {
+                ar_engine_set_device(core, Int32(i), 0, 0, 0, rank) // known, not running: can join later
+            }
         }
-
-        // The aggregate lays channels out device by device, in sub-device order.
-        let actualOrder: [String] = {
-            let full = CA.getStringArray(agg, CA.addr(kAudioAggregateDevicePropertyFullSubDeviceList)) ?? []
-            return Set(full) == Set(order) ? full : order
-        }()
-        var inOffsets: [String: Int] = [:], outOffsets: [String: Int] = [:]
-        var inCounts: [String: Int] = [:], outCounts: [String: Int] = [:]
-        var inAcc = 0, outAcc = 0
-        for uid in actualOrder {
-            let d = byUID[uid]
-            inOffsets[uid] = inAcc; inCounts[uid] = d?.inputChannels ?? 0; inAcc += d?.inputChannels ?? 0
-            outOffsets[uid] = outAcc; outCounts[uid] = d?.outputChannels ?? 0; outAcc += d?.outputChannels ?? 0
-        }
-        let inLayout = CA.streamLayout(agg, kAudioObjectPropertyScopeInput)
-        let outLayout = CA.streamLayout(agg, kAudioObjectPropertyScopeOutput)
-        guard inLayout.reduce(0, +) == inAcc, outLayout.reduce(0, +) == outAcc else {
-            return fail("Channel layout mismatch (in \(inLayout.reduce(0, +))/\(inAcc), out \(outLayout.reduce(0, +))/\(outAcc))", warnings, step: "channel_layout")
-        }
-
-        let g = Graph(aggregate: agg, order: actualOrder,
-                      inOffsets: inOffsets, outOffsets: outOffsets, inCounts: inCounts, outCounts: outCounts,
-                      inLayout: inLayout, outLayout: outLayout,
-                      requestedRate: cfg.sampleRate, requestedBuffer: cfg.bufferFrames, requestedClock: cfg.clockDeviceUID)
-        let actualRate = CA.nominalRate(agg) ?? cfg.sampleRate
-        ar_engine_set_sample_rate(core, actualRate)
-        applyMaps(cfg, g)
+        var names: [String: String] = [:]
+        for uid in order { names[uid] = byUID[uid]?.name ?? configuredName(uid, cfg) }
+        var g = Graph(order: order, names: names, attached: [:], rates: rates, blocks: blocks, attachedAt: [:],
+                      mixRate: mixRate, otherWarnings: [], notes: notes)
+        applyMaps(cfg, g, byUID)
         pushParams()
 
-        let startStatus = ar_engine_start(core, agg)
+        let startStatus = ar_engine_start(core)
         guard startStatus == noErr else {
-            return fail("Couldn't start audio (error \(startStatus))", warnings, step: "start_ioproc")
+            return fail("Couldn't start audio (error \(startStatus))", warnings, step: "start_devices")
         }
+        let now = Date()
+        for (i, uid) in order.enumerated() where used.contains(uid) {
+            let s = ar_engine_device_start_status(core, Int32(i))
+            if s == noErr, let d = byUID[uid] {
+                g.attached[uid] = d.objectID
+                g.attachedAt[uid] = now
+            } else {
+                warnings.append("\(names[uid] ?? uid) couldn't start (error \(s)); its channels are silent")
+                log.event("device_start_failed", ["device": names[uid] ?? uid, "status": Int(s)])
+            }
+        }
+        g.otherWarnings = warnings
         graph = g
-        runningSince = Date()
-        installDeviceListeners(g, byUID)
-
+        for (uid, _) in g.attached {
+            if let d = byUID[uid] { installListeners(for: uid, d) }
+        }
         failures = 0
         stalledTicks = 0
+        reportedGlitches = 0
         lastCallbacks = ar_engine_callback_count(core)
-        let actualFrames = Int(CA.get(agg, CA.addr(kAudioDevicePropertyBufferFrameSize), UInt32(0)) ?? UInt32(frames))
-        let inLatency = latencyMs(agg, kAudioObjectPropertyScopeInput, frames: actualFrames, rate: actualRate)
-        let outLatency = latencyMs(agg, kAudioObjectPropertyScopeOutput, frames: actualFrames, rate: actualRate)
-        log.event("engine_started", ["reason": reason, "build_ms": DiagnosticLog.ms(mach_absolute_time() - began),
-                                     "sample_rate": actualRate, "buffer_frames": actualFrames,
-                                     "latency_in_ms": inLatency, "latency_out_ms": outLatency,
-                                     "aggregate": DiagnosticInfo.device(agg)])
+
+        log.event("engine_started", [
+            "reason": reason, "build_ms": DiagnosticLog.ms(mach_absolute_time() - began),
+            "sample_rate": mixRate, "buffer_frames": cfg.bufferFrames,
+            "clock": masterUID().flatMap { g.names[$0] } ?? NSNull(),
+            "clock_ranks": order.map { uid -> [String: Any] in
+                ["device": g.names[uid] ?? uid, "rank": ranks[uid] ?? -1, "running": g.attached[uid] != nil,
+                 "can_be_clock": abs((rates[uid] ?? 0) - mixRate) < 0.5]
+            },
+            "devices": g.attached.values.map { DiagnosticInfo.device($0) },
+        ])
         awaitFirstCallback(generation: generation, restart: "rebuild")
-        status = EngineStatus(
-            state: .running,
-            message: "Routing \(order.count) device\(order.count == 1 ? "" : "s")",
-            sampleRate: actualRate,
-            bufferFrames: actualFrames,
-            inputLatencyMs: inLatency,
-            outputLatencyMs: outLatency,
-            clockDeviceName: byUID[clock]?.name ?? "",
-            devicesInUse: actualOrder.compactMap { byUID[$0]?.name },
-            warnings: warnings,
-            notes: notes
-        )
+        status = EngineStatus(state: .running, message: "Running", sampleRate: mixRate, notes: notes)
+        refreshStatus()
     }
 
-    /// Channel choices changed but the same devices are in use: just re-point the
-    /// slots. A few milliseconds of silence instead of a full rebuild.
-    private func tryRemap() -> Bool {
-        guard let cfg = config, let g = graph, ar_engine_is_running(core) else { return false }
-        guard cfg.sampleRate == g.requestedRate, cfg.bufferFrames == g.requestedBuffer,
-              cfg.clockDeviceUID == g.requestedClock else { return false }
-        let devices = AudioDeviceInfo.all()
-        let byUID = Dictionary(devices.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
-        guard Set(usedDevices(cfg, byUID)) == Set(g.order) else { return false }
-
-        ar_engine_stop(core)
-        markSilence(reason: "channel remap")
-        applyMaps(cfg, g)
-        pushParams()
-        let ok = ar_engine_start(core, g.aggregate) == noErr
-        log.event("remap", ["ok": ok])
-        guard ok else { return false }
-        runningSince = Date()
-        builtTopology = Topology(cfg)
-        builtSignature = signature(cfg, byUID)
-        lastCallbacks = ar_engine_callback_count(core)
-        awaitFirstCallback(generation: generation, restart: "remap")
-        return true
-    }
-
-    private func applyMaps(_ cfg: RouterConfig, _ g: Graph) {
-        ar_engine_clear_topology(core)
-
-        func ref(_ global: Int, _ layout: [Int]) -> (Int32, Int32)? {
-            var g = global
-            for (buffer, channels) in layout.enumerated() {
-                if g < channels { return (Int32(buffer), Int32(g)) }
-                g -= channels
-            }
-            return nil
+    private func applyMaps(_ cfg: RouterConfig, _ g: Graph, _ byUID: [String: AudioDeviceInfo]) {
+        // Channels are numbered across all of a device's streams, from 0.
+        func map(_ slot: SlotConfig, input: Bool) -> (Int32, Int32, Int32, Int32, Int32)? {
+            guard let uid = slot.deviceUID, let dev = g.index(uid), slot.firstChannel >= 0 else { return nil }
+            if let d = byUID[uid], slot.firstChannel + slot.width > (input ? d.inputChannels : d.outputChannels) { return nil }
+            let c = Int32(slot.firstChannel)
+            return slot.stereo ? (2, dev, c, dev, c + 1) : (1, dev, c, -1, -1)
         }
-        func map(_ slot: SlotConfig, offsets: [String: Int], counts: [String: Int], layout: [Int]) -> (Int32, Int32, Int32, Int32, Int32)? {
-            guard let uid = slot.deviceUID, let base = offsets[uid], let count = counts[uid],
-                  slot.firstChannel >= 0, slot.firstChannel + slot.width <= count,
-                  let a = ref(base + slot.firstChannel, layout) else { return nil }
-            if slot.stereo {
-                guard let b = ref(base + slot.firstChannel + 1, layout) else { return nil }
-                return (2, a.0, a.1, b.0, b.1)
-            }
-            return (1, a.0, a.1, -1, -1)
-        }
-
         var mapped: [[String: Any]] = []
         for (i, slot) in cfg.inputs.prefix(Self.maxInputs).enumerated() {
-            let m = map(slot, offsets: g.inOffsets, counts: g.inCounts, layout: g.inLayout)
+            let m = map(slot, input: true)
             if let m { ar_engine_set_input_map(core, Int32(i), m.0, m.1, m.2, m.3, m.4) }
-            mapped.append(["strip": slot.name, "kind": "input", "mapped": m != nil])
+            mapped.append(["strip": slot.name, "kind": "input", "mapped": m != nil, "device": m.map { Int($0.1) } ?? -1])
         }
         for (o, slot) in cfg.outputs.prefix(Self.maxOutputs).enumerated() {
-            let m = map(slot, offsets: g.outOffsets, counts: g.outCounts, layout: g.outLayout)
+            let m = map(slot, input: false)
             if let m { ar_engine_set_output_map(core, Int32(o), m.0, m.1, m.2, m.3, m.4) }
-            mapped.append(["strip": slot.name, "kind": "output", "mapped": m != nil])
+            mapped.append(["strip": slot.name, "kind": "output", "mapped": m != nil, "device": m.map { Int($0.1) } ?? -1])
         }
-        log.event("channel_map", ["strips": mapped, "in_layout": g.inLayout, "out_layout": g.outLayout])
+        log.event("channel_map", ["strips": mapped, "devices": g.order.map { g.names[$0] ?? $0 }])
     }
 
     private func fail(_ message: String, _ warnings: [String], step: String) {
@@ -533,17 +571,13 @@ final class EngineController {
 
     private func teardown(reason: String) {
         generation += 1
-        deviceListeners.forEach(remove)
-        deviceListeners = []
+        for list in deviceListeners.values { list.forEach(remove) }
+        deviceListeners = [:]
         if ar_engine_is_running(core) {
             ar_engine_stop(core)
             markSilence(reason: reason)
             log.event("audio_stopped", ["reason": reason,
                                         "ms_since_last_callback": DiagnosticLog.ms(from: ar_engine_last_callback_time(core), to: mach_absolute_time()) ?? NSNull()])
-        }
-        if aggregateID != 0 {
-            AudioHardwareDestroyAggregateDevice(aggregateID)
-            aggregateID = 0
         }
         graph = nil
     }
@@ -570,23 +604,13 @@ final class EngineController {
         }
     }
 
-    private func waitForAggregate(_ agg: AudioObjectID, inputs: Int, outputs: Int, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
-            let i = CA.streamLayout(agg, kAudioObjectPropertyScopeInput).reduce(0, +)
-            let o = CA.streamLayout(agg, kAudioObjectPropertyScopeOutput).reduce(0, +)
-            if i == inputs && o == outputs && CA.isAlive(agg) { return true }
-            usleep(20_000)
-        } while Date() < deadline
-        return false
-    }
-
     private func streamsAreFloat32(_ device: AudioObjectID) -> Bool {
         for scope in [kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput] {
             for stream in CA.getArray(device, CA.addr(kAudioDevicePropertyStreams, scope), AudioObjectID(0)) {
                 guard let f = CA.get(stream, CA.addr(kAudioStreamPropertyVirtualFormat), AudioStreamBasicDescription()) else { continue }
                 if f.mFormatID != kAudioFormatLinearPCM || f.mFormatFlags & kAudioFormatFlagIsFloat == 0 || f.mBitsPerChannel != 32 {
-                    log.event("unsupported_stream_format", ["stream": Int(stream), "format": DiagnosticInfo.fourCC(f.mFormatID),
+                    log.event("unsupported_stream_format", ["device": DiagnosticInfo.deviceName(device), "stream": Int(stream),
+                                                            "format": DiagnosticInfo.fourCC(f.mFormatID),
                                                             "flags": Int(f.mFormatFlags), "bits": Int(f.mBitsPerChannel)])
                     return false
                 }
@@ -604,13 +628,136 @@ final class EngineController {
         return rate > 0 ? total / rate * 1000 : 0
     }
 
+    // MARK: - One device at a time
+
+    /// The device running the mix right now.
+    private func masterUID() -> String? {
+        guard let g = graph else { return nil }
+        let m = Int(ar_engine_master(core))
+        return m >= 0 && m < g.order.count ? g.order[m] : nil
+    }
+
+    /// Status after anything changed: which devices run, which clock leads, the latency through it.
+    private func refreshStatus() {
+        guard let g = graph, let cfg = config, status.state == .running else { return }
+        var s = status
+        let running = g.order.filter { g.attached[$0] != nil }
+        s.devicesInUse = running.map { g.names[$0] ?? $0 }
+        s.engineDevices = g.order.map { g.names[$0] ?? $0 }
+        s.message = running.isEmpty ? "Waiting for devices…" : "Routing \(running.count) device\(running.count == 1 ? "" : "s")"
+        s.warnings = connectionWarnings(cfg, running: Set(running)) + g.otherWarnings
+        s.notes = g.notes
+        s.sampleRate = g.mixRate
+        if let uid = masterUID(), let id = g.attached[uid] {
+            let frames = g.blocks[uid] ?? cfg.bufferFrames
+            s.clockDeviceName = g.names[uid] ?? uid
+            s.bufferFrames = frames
+            s.inputLatencyMs = latencyMs(id, kAudioObjectPropertyScopeInput, frames: frames, rate: g.mixRate)
+            s.outputLatencyMs = latencyMs(id, kAudioObjectPropertyScopeOutput, frames: frames, rate: g.mixRate)
+        } else {
+            s.clockDeviceName = "none"
+        }
+        status = s
+    }
+
+    /// Stops one device; its channels go silent, everything else plays on. If it
+    /// was running the mix, the engine hands the mix to the next best device first.
+    private func detach(_ uid: String, reason: String) {
+        guard let g = graph, let i = g.index(uid), g.attached[uid] != nil else { return }
+        let wasClock = masterUID() == uid
+        removeListeners(uid)
+        ar_engine_detach_device(core, i)
+        graph?.attached[uid] = nil
+        log.event("device_detached", ["device": g.names[uid] ?? uid, "reason": reason, "was_clock": wasClock,
+                                      "clock_now": masterUID().flatMap { g.names[$0] } ?? "none"])
+        if wasClock {
+            ClockHealth.bump(uid, by: 2)
+            pushRanks()
+        }
+        refreshStatus()
+        if masterUID() == nil, !(graph?.attached.isEmpty ?? true) {
+            // Nothing left can run the mix at this rate (say only a 44.1 kHz device
+            // remains): rebuild around what's there.
+            scheduleRebuild(after: 0.5, reason: "no running device can lead the mix at \(Int(g.mixRate)) Hz")
+        }
+    }
+
+    /// (Re)starts one device without touching the others: after it was plugged
+    /// in, changed rate, or went quiet.
+    private func attach(_ uid: String, setRate: Bool, reason: String) {
+        guard let g = graph, let cfg = config, let i = g.index(uid) else { return }
+        guard let d = AudioDeviceInfo.all().first(where: { $0.uid == uid }) else {
+            log.event("device_attach_skipped", ["device": g.names[uid] ?? uid, "reason": reason, "why": "not connected"])
+            return
+        }
+        // Back with different channels: the slots would point at the wrong ones.
+        if let old = builtSignature.first(where: { $0.uid == uid }), old.objectID != 0,
+           old.inputs != d.inputChannels || old.outputs != d.outputChannels {
+            scheduleRebuild(after: 0, reason: "\(d.name) came back with different channels")
+            return
+        }
+        if setRate { CA.setNominalRate(d.objectID, cfg.sampleRate) }
+        let rate = CA.nominalRate(d.objectID) ?? d.sampleRate
+        let frames = setBufferFrames(d.objectID, cfg.bufferFrames)
+        guard streamsAreFloat32(d.objectID) else {
+            log.event("device_attach_skipped", ["device": d.name, "reason": reason, "why": "unsupported sample format"])
+            return
+        }
+        removeListeners(uid)
+        let s = ar_engine_attach_device(core, i, d.objectID, rate, UInt32(frames))
+        log.event("device_attached", ["device": d.name, "reason": reason, "status": Int(s), "rate": rate,
+                                      "buffer_frames": frames, "can_be_clock": abs(rate - g.mixRate) < 0.5,
+                                      "clock": masterUID().flatMap { g.names[$0] } ?? "none"])
+        guard s == noErr else {
+            graph?.attached[uid] = nil
+            refreshStatus()
+            return
+        }
+        graph?.attached[uid] = d.objectID
+        graph?.rates[uid] = rate
+        graph?.blocks[uid] = frames
+        graph?.attachedAt[uid] = Date()
+        graph?.names[uid] = d.name
+        if let k = builtSignature.firstIndex(where: { $0.uid == uid }) {
+            builtSignature[k] = DeviceSignature(uid: uid, objectID: d.objectID, inputs: d.inputChannels, outputs: d.outputChannels)
+        }
+        installListeners(for: uid, d)
+        refreshStatus()
+    }
+
+    private func sampleRateChanged(_ uid: String, _ object: AudioObjectID, _ name: String, _ gen: Int) {
+        guard let g = graph else { return }
+        let rate = CA.nominalRate(object)
+        let before = g.rates[uid]
+        let current = gen == generation && g.attached[uid] == object
+        var changed = false
+        if current, let rate, let before { changed = abs(rate - before) > 0.5 }
+        var action = !current ? "ignored: from a previous engine" : "none (rate unchanged)"
+        var rebuildAll = false
+        if changed, let rate {
+            let othersCanLead = g.attached.keys.contains { $0 != uid && abs((g.rates[$0] ?? 0) - g.mixRate) < 0.5 }
+            rebuildAll = !(abs(rate - g.mixRate) < 0.5 || othersCanLead)
+            action = rebuildAll ? "rebuild (no device left at the engine's \(Int(g.mixRate)) Hz)"
+                                : "reattach this device only, resampled at its new rate"
+        }
+        log.event("sample_rate_changed", ["device": name, "rate": rate ?? NSNull(), "rate_at_attach": before ?? NSNull(),
+                                          "engine_rate": g.mixRate, "action": action])
+        guard changed, let rate else { return }
+        if rebuildAll {
+            status.message = "Sample rate changed elsewhere — resetting…"
+            scheduleRebuild(after: 1.0, reason: "\(name) reported sample rate \(Int(rate)) Hz, and no device is left at the engine's \(Int(g.mixRate)) Hz")
+        } else {
+            attach(uid, setRate: false, reason: "\(name) changed to \(Int(rate)) Hz")
+        }
+    }
+
     // MARK: - Listening
 
     /// Core Audio delivers notifications with dispatch_sync onto the listener's
-    /// queue, and some HAL calls (creating an aggregate, for one) wait for those
-    /// notifications to be delivered. If listeners ran on `hal` while `hal` was
-    /// inside such a call, both would wait on each other forever. So listeners get
-    /// their own queue and only ever hand work to `hal` asynchronously.
+    /// queue, and some HAL calls wait for those notifications to be delivered. If
+    /// listeners ran on `hal` while `hal` was inside such a call, both would wait
+    /// on each other forever. So listeners get their own queue and only ever hand
+    /// work to `hal` asynchronously.
     private let notifyQueue = DispatchQueue(label: "com.philipwarda.audioangel.notify")
     /// Raw property changes are read and logged here, off both of the queues above.
     private let observeQueue = DispatchQueue(label: "com.philipwarda.audioangel.observe", qos: .utility)
@@ -685,6 +832,8 @@ final class EngineController {
         ].compactMap { $0 }
     }
 
+    /// Devices came or went. Ours are detached or attached one at a time; only a
+    /// device that comes back with different channels needs a rebuild.
     private func systemDevicesChanged() {
         DispatchQueue.main.async { self.onSystemDevicesChanged?() }
         let devices = AudioDeviceInfo.all()
@@ -695,107 +844,233 @@ final class EngineController {
         guard started, let cfg = config else { return }
         let byUID = Dictionary(devices.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         let sig = signature(cfg, byUID)
-        let affects = sig != builtSignature
-        var fields: [String: Any] = ["added": added, "removed": removed, "affects_engine": affects]
-        if affects {
+        var fields: [String: Any] = ["added": added, "removed": removed]
+
+        guard let g = graph else {
+            // Not running (waiting for a device, or between retries): any change to ours means try again.
+            let affects = sig != builtSignature
+            fields["affects_engine"] = affects
+            fields["action"] = affects ? "rebuild in 750 ms" : "none"
+            log.event("devices_changed", fields)
+            if affects {
+                status.message = "Devices changed — reconnecting…"
+                scheduleRebuild(after: 0.75, reason: "device list changed while not running")
+            }
+            return
+        }
+
+        let usable = Set(usedDevices(cfg, byUID))
+        var actions: [String] = []
+        var toDetach: [String] = []
+        var toAttach: [String] = []
+        var rebuildNeeded = false
+        for s in sig {
+            let name = g.names[s.uid] ?? s.uid
+            let present = s.objectID != 0
+            let running = g.attached[s.uid] != nil
+            if let old = builtSignature.first(where: { $0.uid == s.uid }), old.objectID != 0, present,
+               old.inputs != s.inputs || old.outputs != s.outputs {
+                actions.append("\(name) has different channels now: rebuild")
+                rebuildNeeded = true
+            } else if running && !present {
+                actions.append("detach \(name)")
+                toDetach.append(s.uid)
+            } else if running, present, g.attached[s.uid] != s.objectID {
+                actions.append("restart \(name) (it came back as a new device)")
+                toAttach.append(s.uid)
+            } else if !running, present, usable.contains(s.uid) {
+                actions.append("attach \(name) in 750 ms")
+                toAttach.append(s.uid)
+            }
+        }
+        fields["affects_engine"] = !actions.isEmpty
+        fields["action"] = actions.isEmpty ? "none" : actions.joined(separator: "; ")
+        if !actions.isEmpty {
             fields["before"] = builtSignature.map(\.logged)
             fields["after"] = sig.map(\.logged)
-            fields["action"] = "rebuild in 750 ms"
-        } else {
-            fields["action"] = "none"
         }
         log.event("devices_changed", fields)
-        if affects {
-            // USB devices often appear before they're ready; give them a moment.
+
+        if rebuildNeeded {
             status.message = "Devices changed — reconnecting…"
-            scheduleRebuild(after: 0.75, reason: "device list changed: "
-                            + (removed.map { "removed \($0["name"] ?? "")" } + added.map { "added \($0["name"] ?? "")" }
-                               + (added.isEmpty && removed.isEmpty ? ["a device in use changed"] : [])).joined(separator: ", "))
+            scheduleRebuild(after: 0.75, reason: "a device in use changed its channels")
+            return
+        }
+        for uid in toDetach { detach(uid, reason: "\(g.names[uid] ?? uid) was unplugged") }
+        // USB devices often appear before they're ready; give them a moment.
+        let gen = generation
+        for uid in toAttach {
+            hal.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.attach(uid, setRate: true, reason: "\(g.names[uid] ?? uid) was plugged in")
+            }
         }
     }
 
-    private func installDeviceListeners(_ g: Graph, _ byUID: [String: AudioDeviceInfo]) {
-        var listeners: [Listener?] = []
+    private func installListeners(for uid: String, _ d: AudioDeviceInfo) {
         let gen = generation
-        listeners.append(listen(g.aggregate, kAudioDeviceProcessorOverload) { [weak self] in
+        let object = d.objectID, name = d.name
+        var list: [Listener?] = []
+        list.append(listen(object, kAudioDeviceProcessorOverload) { [weak self] in
             // Devices settling in the first moments after a start can trip this;
             // that isn't a dropout during playing, so it isn't counted.
-            guard let self else { return }
-            let sinceStart = Date().timeIntervalSince(self.runningSince)
-            let counted = sinceStart > 2 // unchanged from v1.0; the log notes stale engines separately
-            log.event("overload", ["seconds_since_start": (sinceStart * 1000).rounded() / 1000, "counted": counted,
-                                   "stale_engine": gen != self.generation])
+            guard let self, gen == self.generation else { return }
+            let sinceStart = Date().timeIntervalSince(self.graph?.attachedAt[uid] ?? .distantPast)
+            let counted = sinceStart > 2
+            log.event("overload", ["device": name, "is_clock": self.masterUID() == uid,
+                                   "seconds_since_start": (sinceStart * 1000).rounded() / 1000, "counted": counted])
             guard counted else { return }
             DispatchQueue.main.async { self.onOverload?() }
         })
-        let names = [g.aggregate: "Audio Angel Engine"].merging(
-            g.order.compactMap { uid in byUID[uid].map { ($0.objectID, $0.name) } }, uniquingKeysWith: { a, _ in a })
-        for (object, name) in names {
-            let rateAtBuild = CA.nominalRate(object)
-            listeners.append(listen(object, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
-                guard let self else { return }
-                let alive = CA.isAlive(object)
-                let current = gen == self.generation
-                let act = current && !alive
-                log.event("device_alive_changed", ["device": name, "alive": alive,
-                                                   "action": !current ? "ignored: from a previous engine" : act ? "rebuild in 500 ms" : "none"])
-                guard act else { return }
-                self.status.message = "A device went away — reconnecting…"
-                self.scheduleRebuild(after: 0.5, reason: "\(name) reported it is no longer alive")
-            })
-            listeners.append(listen(object, kAudioDevicePropertyNominalSampleRate) { [weak self] in
-                guard let self else { return }
-                let rate = CA.nominalRate(object)
-                let current = gen == self.generation
-                let differs = rate.map { abs($0 - g.requestedRate) > 0.5 } ?? false
-                let act = current && differs
-                log.event("sample_rate_changed", [
-                    "device": name, "rate": rate ?? NSNull(), "rate_at_build": rateAtBuild ?? NSNull(),
-                    "engine_rate": g.requestedRate,
-                    "action": !current ? "ignored: from a previous engine"
-                        : act ? "rebuild in 1000 ms (rate differs from engine rate)" : "none (rate matches engine rate)",
-                ])
-                guard act else { return }
-                self.status.message = "Sample rate changed elsewhere — resetting…"
-                self.scheduleRebuild(after: 1.0, reason: "\(name) reported sample rate \(rate.map { String(Int($0)) } ?? "?") Hz, engine runs at \(Int(g.requestedRate)) Hz")
-            })
-            listeners.append(observeAll(object, label: name))
-        }
-        deviceListeners = listeners.compactMap { $0 }
+        list.append(listen(object, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
+            guard let self else { return }
+            let alive = CA.isAlive(object)
+            let current = gen == self.generation && self.graph?.attached[uid] == object
+            log.event("device_alive_changed", ["device": name, "alive": alive,
+                                               "action": !current ? "ignored: not running" : alive ? "none" : "detach this device only"])
+            guard current, !alive else { return }
+            self.detach(uid, reason: "\(name) reported it is no longer alive")
+        })
+        list.append(listen(object, kAudioDevicePropertyNominalSampleRate) { [weak self] in
+            self?.sampleRateChanged(uid, object, name, gen)
+        })
+        list.append(observeAll(object, label: name))
+        deviceListeners[uid] = list.compactMap { $0 }
     }
 
-    /// If the audio thread stops calling us while we think we're running, rebuild.
+    private func removeListeners(_ uid: String) {
+        deviceListeners[uid]?.forEach(remove)
+        deviceListeners[uid] = nil
+    }
+
+    // MARK: - Watching
+
     private func startWatchdog() {
         let timer = DispatchSource.makeTimerSource(queue: hal)
-        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.schedule(deadline: .now() + 1, repeating: 0.5)
         timer.setEventHandler { [weak self] in self?.watchdogTick() }
         timer.resume()
         watchdog = timer
     }
 
+    private var ticks = 0
+
     private func watchdogTick() {
-        guard status.state == .running, ar_engine_is_running(core) else {
+        drainEvents()
+        guard status.state == .running, ar_engine_is_running(core), let g = graph else {
             stalledTicks = 0
             return
         }
+        countGlitches(g)
+        ticks += 1
+        guard ticks % 2 == 0 else { return } // the rest once a second
+
+        // One device gone quiet while the rest play: restart just that one.
+        for (uid, _) in g.attached {
+            guard let i = g.index(uid) else { continue }
+            let ms = ar_engine_device_ms_since_callback(core, i)
+            let running = Date().timeIntervalSince(g.attachedAt[uid] ?? .distantPast)
+            guard running > 3, ms < 0 || ms > Self.deviceSilentRestart * 1000 else { continue }
+            if let last = lastDeviceRestart[uid], Date().timeIntervalSince(last) < 5 { continue }
+            lastDeviceRestart[uid] = Date()
+            log.event("device_silent", ["device": g.names[uid] ?? uid, "ms_since_callback": ms < 0 ? -1 : ms.rounded(),
+                                        "action": "restart this device only"])
+            ClockHealth.bump(uid, by: 1)
+            attach(uid, setRate: false, reason: "no callbacks for \(Int(Self.deviceSilentRestart)) s")
+        }
+
+        // No mix at all for 5 s (no device left that can run it): rebuild.
         let count = ar_engine_callback_count(core)
         if count == lastCallbacks {
             stalledTicks += 1
-            let agg = graph?.aggregate ?? 0
             log.event("watchdog_no_callbacks", [
                 "seconds": stalledTicks, "callbacks": Int(count),
-                "aggregate_alive": agg != 0 && CA.isAlive(agg),
-                "aggregate_running": agg != 0 ? Int(CA.get(agg, CA.addr(kAudioDevicePropertyDeviceIsRunning), UInt32(0)) ?? 0) : 0,
-                "action": stalledTicks >= 3 ? "rebuild now" : "keep watching",
+                "clock": masterUID().flatMap { g.names[$0] } ?? "none",
+                "action": stalledTicks >= 5 ? "rebuild now" : "keep watching",
             ])
-            if stalledTicks >= 3 {
+            if stalledTicks >= 5 {
                 stalledTicks = 0
                 status.message = "Audio stalled — restarting…"
-                scheduleRebuild(after: 0, reason: "watchdog: no audio callbacks for 3 s")
+                scheduleRebuild(after: 0, reason: "watchdog: no mix for 5 s")
             }
         } else {
             stalledTicks = 0
         }
         lastCallbacks = count
+    }
+
+    /// Engine events (clock moves, device stalls), queued lock-free by the audio threads.
+    private func drainEvents() {
+        guard let g = graph else {
+            var ev = ar_event()
+            while ar_engine_pop_event(core, &ev) {} // nothing to attribute them to
+            return
+        }
+        func name(_ i: Int32) -> String {
+            i >= 0 && Int(i) < g.order.count ? (g.names[g.order[Int(i)]] ?? g.order[Int(i)]) : "none"
+        }
+        var ev = ar_event()
+        var clockMoved = false
+        while ar_engine_pop_event(core, &ev) {
+            if ev.kind == UInt32(AR_EVENT_MASTER_CHANGED) {
+                log.event("clock_moved", ["from": name(ev.from), "to": name(ev.to),
+                                          "old_clock_silent_ms": ev.value_ms >= 0 ? ev.value_ms.rounded() : -1,
+                                          "why": "the device running the mix stopped calling back"])
+                if ev.from >= 0, Int(ev.from) < g.order.count { ClockHealth.bump(g.order[Int(ev.from)], by: 2) }
+                clockMoved = true
+            } else if ev.kind == UInt32(AR_EVENT_DEVICE_STALLED) {
+                log.event("device_stalled", ["device": name(ev.from), "gap_ms": (ev.value_ms * 10).rounded() / 10])
+                if ev.from >= 0, Int(ev.from) < g.order.count { ClockHealth.bump(g.order[Int(ev.from)], by: 0.5) }
+            }
+        }
+        if clockMoved {
+            pushRanks()
+            refreshStatus()
+        }
+    }
+
+    /// Ports that ran dry or were cut back, and clock moves, are audible: count them as dropouts.
+    private func countGlitches(_ g: Graph) {
+        var total = ar_engine_master_switches(core)
+        for i in 0..<g.order.count {
+            var st = ar_device_stats()
+            ar_engine_peek_device_stats(core, Int32(i), &st)
+            total += st.input.underruns + st.input.resyncs + st.output.underruns + st.output.resyncs
+        }
+        if total > reportedGlitches {
+            let n = Int(total - reportedGlitches)
+            DispatchQueue.main.async { for _ in 0..<n { self.onOverload?() } }
+        }
+        reportedGlitches = total // also when a re-attached device restarted its counters
+    }
+
+    private func deviceReport(_ i: Int32, _ uid: String, _ g: Graph) -> [String: Any] {
+        var st = ar_device_stats()
+        ar_engine_take_device_stats(core, i, &st)
+        func r(_ x: Double, _ places: Double = 100) -> Double { (x * places).rounded() / places }
+        func port(_ p: ar_port_stats) -> [String: Any] {
+            [
+                "running": p.state == Int32(AR_PORT_RUNNING),
+                "fill_ms": r(p.fill_ms), "target_ms": r(p.target_ms),
+                "least_headroom_ms": p.min_headroom_ms >= 0 ? r(p.min_headroom_ms) : -1,
+                "ratio": p.ratio, "correction_ppm": r(p.correction_ppm, 10),
+                "underruns": Int(p.underruns), "overruns": Int(p.overruns),
+                "resyncs": Int(p.resyncs), "starts": Int(p.primes),
+            ]
+        }
+        var d: [String: Any] = [
+            "name": g.names[uid] ?? uid,
+            "running": st.present,
+            "clock": st.is_master,
+            "can_be_clock": st.can_be_master,
+            "callbacks": Int(st.callbacks),
+            "stalls": Int(st.stalls),
+            "max_gap_ms": r(st.max_gap_ms),
+            "ms_since_callback": st.ms_since_callback < 0 ? -1 : r(st.ms_since_callback, 1),
+        ]
+        // While a device runs the mix its ports are idle; their numbers would only confuse.
+        if st.has_input && !st.is_master { d["in"] = port(st.input) }
+        if st.has_output && !st.is_master { d["out"] = port(st.output) }
+        return d
     }
 }

@@ -138,10 +138,11 @@ Every strip reads top to bottom, the way sound flows.
 - **⚠** next to the status: something needs attention, usually a device that isn't
   connected. Click it to read what.
 - **ⓘ**: good to know, nothing to do. For example, the Yamaha's USB audio only runs
-  at 44.1 kHz, so macOS converts it to 48 kHz on the way in.
-- **Dropouts:** times the Mac couldn't prepare audio in time and a tiny click got
-  through. An odd one is harmless; if it climbs while you play, raise the buffer
-  size. The first two seconds after a start aren't counted.
+  at 44.1 kHz, so Audio Angel resamples it to 48 kHz.
+- **Dropouts:** audible hiccups: a device that missed its deadline, a channel whose
+  device stopped delivering audio for a moment, or the clock moving to another
+  device. An odd one is harmless; if it climbs while you play, raise the buffer
+  size. The first two seconds after a device starts aren't counted.
 - **Clipped:** times an output went over full scale and the final safety stage
   caught it — usually two loud sources adding up. Turn that output down a little.
 - Click a counter to clear it; **↻** restarts the engine and clears both.
@@ -153,24 +154,41 @@ Every strip reads top to bottom, the way sound flows.
 
 ## How it works
 
-**One clock, one callback.** Audio Angel builds a hidden, private *aggregate device*
-out of every device you've assigned. Core Audio keeps them all in step (your USB
-interface is the master clock; the others are drift-corrected against it). Then
-one audio callback sees every input and every output at the same moment. Routing
-is a plain matrix mix: no buffers between devices, no extra delay added.
+**Every device on its own clock, like an analog desk.** Each device you've
+assigned runs its own audio callback at its own pace. One of them is the
+*clock*: its callback runs the mix, and reads and writes its own inputs and
+outputs directly, with nothing added. Every other device is joined to the mix by
+a small buffer in each direction with a resampler on it (libsamplerate,
+`Sources/SampleRate`). A slow control loop watches how full each buffer is and
+nudges that resampler by a few parts per million, so it follows the tiny speed
+difference between two "48 kHz" devices continuously, and converts real rate
+differences (the piano's 44.1 kHz) properly. Nothing is ever dropped, repeated or
+resynchronised to stay in time. The price: about 8 ms of extra delay on devices
+other than the clock at a 128 buffer (about 17 ms for one stuck at 512).
 
-**The audio thread is plain C** (`Sources/RouterCore`). It never allocates memory,
-takes a lock, or calls into Swift. Each input runs low-cut → compressor → fader →
-limiter; none of it adds latency, and every effect is crossfaded when switched so
-nothing clicks. The UI changes levels through lock-free atomics, smoothed over
-~10 ms. A soft safety stage on every output means nothing leaves the app above full
-scale.
+**Trouble stays where it starts.** A device that stalls, is unplugged or changes
+rate only silences its own channels (with a short fade) and comes back on its own.
+If the clock device itself stalls for 50 ms, the best healthy device takes over
+the mix from inside the audio threads: the other devices lose about 66 ms, and
+nothing restarts. **Auto** picks the clock: the device chosen in Settings if any,
+else an interface, then built-in audio, then a virtual device like BlackHole,
+Bluetooth last; a device that has recently let the mix down is trusted less (this
+fades over a few launches). Only a device that runs at the mix rate can be the
+clock. It never moves back by itself (that would cost another short gap); the
+next restart or settings change picks the best device again.
+
+**The audio threads are plain C** (`Sources/RouterCore`). They never allocate
+memory, take a lock, log or call into Swift. Each input runs low-cut →
+compressor → fader → limiter; none of it adds latency, and every effect is
+crossfaded when switched so nothing clicks. The UI changes levels through
+lock-free atomics, smoothed over ~10 ms. A soft safety stage on every output means
+nothing leaves the app above full scale.
 
 **The rest is Swift / SwiftUI** (`Sources/AudioAngel`):
 
 | File                    | What it does |
 |-------------------------|--------------|
-| `EngineController.swift`| Builds the aggregate device, maps strips to channels, and heals itself (below). |
+| `EngineController.swift`| Starts each device, maps strips to channels, ranks the clock candidates, and handles devices coming and going one at a time (below). |
 | `RouterModel.swift`     | App state, saving, meters at 30 fps. |
 | `Mixer.swift`           | The strips: sources, effects, faders, sends, outputs. |
 | `Views.swift`           | The window, status bar, and Settings. |
@@ -180,19 +198,21 @@ scale.
 
 ### Built to stay up
 
-- **Plug and unplug freely.** The app listens for device changes. When a device it
-  needs appears, disappears or changes, it rebuilds the engine automatically. The
-  other devices keep their settings, and a missing device just goes quiet until it
-  returns.
-- **Changing channels doesn't rebuild.** The engine re-points the strips in a few
-  milliseconds.
+- **Plug and unplug freely.** Unplugging a device silences only its channels; plug
+  it back in and it rejoins after about a second, without anything else stopping.
+  Only a device that comes back with a different number of channels rebuilds.
+- **If another app changes the sample rate** of a device in use, Audio Angel
+  doesn't fight it: it resamples that device at its new rate, again without
+  touching the others. (If no device is left at the mix rate, it rebuilds.)
+- **Watchdogs:** a device that stops calling back for 2 seconds while the rest play
+  is restarted on its own. Only if no device at all can run the mix for 5 seconds
+  does the engine rebuild.
+- **Settings changes** that alter which devices, channels, rate, buffer or clock are
+  used rebuild the engine, with a short silence.
 - **Sleep/wake:** it rebuilds after waking, once USB devices are back.
-- **Watchdog:** if the audio callback stops for 3 seconds, the engine restarts.
 - **If a build fails**, it retries with backoff (2, 4, 8, 15 s…) and says why.
-- **If another app changes the sample rate** of a device in use, it puts it back.
 - **App Nap is disabled** while it runs, so macOS never throttles the audio.
-- The engine's aggregate device is *private*. It disappears when the app quits,
-  even if it crashes, so it never clutters your Sound settings.
+- Nothing is added to your Sound settings: there is no aggregate device any more.
 
 ---
 
@@ -214,8 +234,10 @@ editor and easy to analyse. Every line has `t` (time, to the millisecond), `s`
 | `sample_rate_changed`, `device_alive_changed`, `devices_changed` | Each notification the engine acted on or ignored, with the values it saw and its decision |
 | `hal_property` | Every raw change Core Audio reported on the devices in use, whether or not it caused anything |
 | `audio_stopped` / `audio_resumed` | When sound stopped, why, and **how long it was silent**, measured on the audio thread's own clock |
-| `set_device_rate`, `aggregate_created`, `aggregate_ready`, `engine_started`, `rebuild_failed` | Each step of a restart and how long it took |
-| `heartbeat` (every 2 s) | Callbacks on time, the longest gap between them, each strip's peak level and any stretch of exact digital silence, clips, dropouts |
+| `set_device_rate`, `engine_started` (with the clock ranking), `rebuild_failed` | Each step of a restart and how long it took |
+| `device_detached`, `device_attached`, `device_silent` | One device leaving or (re)joining, and why, while the rest kept playing |
+| `clock_moved`, `device_stalled`, `clock_ranks` | The clock moving to another device (from, to, how long the old one had been silent), any device pausing for more than 50 ms, and the updated clock preference |
+| `heartbeat` (every 2 s) | Mixes on time, the longest gap between them, each strip's peak level and any stretch of exact digital silence, clips, dropouts, and per device: callbacks, stalls, longest gap, and for each of its buffers the fill level against target, the ppm of correction, the least headroom left, underruns, overruns and restarts |
 | `overload`, `watchdog_no_callbacks` | Missed audio deadlines and stalls |
 | `config`, `devices`, `session_start` | Your settings, every device with its rates and latencies, the Mac, other running apps, sleep/wake |
 
@@ -227,7 +249,8 @@ audio thread, so recording can't cause a dropout.
 ## Checks
 
 ```bash
-./build.sh test                                               # engine tests only (no hardware)
+./build.sh test                                               # engine tests + short drift simulation (no hardware)
+build/obj/DriftSim --hours 3                                  # the drift simulation as a 3-hour soak (~30 min of CPU)
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --list-devices
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --probe      # silent run on the speakers
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --probe --log DIR  # and check the log explains a forced restart
@@ -237,7 +260,18 @@ audio thread, so recording can't cause a dropout.
 
 The engine tests cover routing, mixing, gain, mute, meters, garbage input, bad
 channel maps, and each effect against its specification (the low-cut's −3 dB point,
-the compressor's curve, the limiter's ceiling, switching without clicks).
+the compressor's curve, the limiter's ceiling, switching without clicks); and with
+several simulated devices: mixing across them, the clock stalling and another
+taking over, a device detached, re-attached or just going silent without the
+others noticing, and a 44.1 kHz device never taking over a 48 kHz mix.
+
+`DriftSim` simulates devices on deliberately wrong clocks (up to ±100 ppm apart),
+at 44.1 and 48 kHz, with different buffer sizes and callback jitter, plus a device
+vanishing and the clock device stalling, and runs a sine through the buffers and
+through the whole engine. It checks every sample: the output must stay a clean,
+continuous sine (one dropped or repeated sample is caught), with no underruns or
+overruns, the resampling ratio locked to the true clock ratio, and the buffers on
+target.
 
 `--probe` builds a real engine on the built-in speakers (output only: silent, and no
 microphone prompt). It checks that callbacks arrive at the right rate, rebuilds at a

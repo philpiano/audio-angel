@@ -108,7 +108,13 @@ typedef struct {
     ar_port_stats input;     // device -> mix (unused while it is the master)
     ar_port_stats output;    // mix -> device (unused while it is the master)
 } ar_device_stats;
+// Read stats on the thread that starts, stops, attaches and detaches (they
+// replace a device's ports); everything else here is safe from any thread.
 void ar_engine_take_device_stats(ar_engine *e, int dev, ar_device_stats *out);
+// The same without resetting the "since the last take" values, for a second reader.
+void ar_engine_peek_device_stats(ar_engine *e, int dev, ar_device_stats *out);
+// How long since the device last called back; -1 if it hasn't since it started.
+double ar_engine_device_ms_since_callback(ar_engine *e, int dev);
 
 // Events from the audio threads, queued without locks for the diagnostic log.
 enum { AR_EVENT_MASTER_CHANGED = 1, AR_EVENT_DEVICE_STALLED = 2 };

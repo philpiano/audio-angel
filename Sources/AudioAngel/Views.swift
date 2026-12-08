@@ -367,7 +367,7 @@ struct EngineSettings: View {
                     }
                     .labelsHidden()
                     .fixedSize()
-                    hint("The device every other device keeps time with. Auto picks your interface.")
+                    hint("The device that runs the mix; the others are kept in time with it. Auto picks your interface, and if the clock device stalls or is unplugged another takes over by itself.")
                 }
             }
             Divider()

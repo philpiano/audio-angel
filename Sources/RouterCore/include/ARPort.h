@@ -76,6 +76,8 @@ void ar_port_restart(ar_port *p);
 
 // Any thread. Counters are totals; min_headroom_ms resets on each call.
 void ar_port_take_stats(ar_port *p, ar_port_stats *out);
+// The same, without resetting anything.
+void ar_port_peek_stats(ar_port *p, ar_port_stats *out);
 
 #ifdef __cplusplus
 }

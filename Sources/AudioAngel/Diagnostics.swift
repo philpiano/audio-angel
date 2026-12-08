@@ -7,10 +7,10 @@ import SwiftUI
 /// Headless checks, run from Terminal:
 ///
 ///   AudioAngel --list-devices   every device, its UID, channels and rate
-///   AudioAngel --probe          builds a real aggregate on the built-in speakers
-///                               (silent, output-only, no microphone prompt), runs
-///                               the engine, rebuilds it at a new buffer size, and
-///                               reports whether audio callbacks flowed.
+///   AudioAngel --probe          runs the real engine on the built-in speakers
+///                               (silent, output-only, no microphone prompt),
+///                               rebuilds it at a new buffer size, and reports
+///                               whether audio callbacks flowed.
 ///   AudioAngel --probe --log DIR  the same, recording a diagnostic log in DIR; it also
 ///                               changes the speakers' sample rate behind the engine's
 ///                               back (then restores it) and checks the log explains
@@ -45,7 +45,7 @@ enum Diagnostics {
             model.showForScreenshot(EngineStatus(
                 state: .running, message: "Routing 5 devices",
                 sampleRate: 48000, bufferFrames: 128, inputLatencyMs: 6.1, outputLatencyMs: 6.8,
-                notes: ["Digital Piano only runs at 44.1 kHz, so macOS converts it to 48 kHz on the way in. Nothing to fix."]))
+                notes: ["Digital Piano only runs at 44.1 kHz, so Audio Angel resamples it to 48 kHz. Nothing to fix."]))
         }
         let root = Group {
             if settings { SettingsView() } else { ContentView() }
