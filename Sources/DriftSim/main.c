@@ -10,12 +10,14 @@
 //   * the level is right, the ratio has locked onto the true clock ratio, and
 //     the fill level sits on its target
 // The fault scenarios check that a device that stops only silences its own
-// port, and that the port comes back by itself.
+// port, and that the port comes back by itself. The whole-engine scenarios run
+// three simulated devices through RouterCore itself, including a master stall.
 //
 //   DriftSim                 every scenario, 10 simulated minutes each
 //   DriftSim --hours 3       every scenario, 3 simulated hours each
 
 #include "ARPort.h"
+#include "RouterCore.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -54,6 +56,8 @@ typedef struct {
     double prev[2][CH];
     int have;
     double max_res, min_head;
+    double ratio_sum, ratio_worst_ppm; // after settling: mean ratio, and the furthest it strayed
+    uint64_t ratio_n;
     uint64_t gap_blocks, checked;
     double sumsq;
     uint64_t n;
@@ -161,6 +165,13 @@ static void run(scenario *s, double seconds) {
                     ar_port_take_stats(sp->p, &st);
                     if (st.min_headroom_ms >= 0.0 && (sp->min_head == 0.0 || st.min_headroom_ms < sp->min_head))
                         sp->min_head = st.min_headroom_ms;
+                    if (st.state == AR_PORT_RUNNING) {
+                        const double truth = true_rate(d) / true_rate(w);
+                        const double dev_ppm = fabs(st.ratio / truth - 1.0) * 1e6;
+                        if (dev_ppm > sp->ratio_worst_ppm) sp->ratio_worst_ppm = dev_ppm;
+                        sp->ratio_sum += st.ratio;
+                        sp->ratio_n++;
+                    }
                 } else {
                     sp->have = 0;
                 }
@@ -177,10 +188,11 @@ static void run(scenario *s, double seconds) {
         ar_port_stats st;
         ar_port_take_stats(sp->p, &st);
         const double truth = true_rate(r) / true_rate(w);
-        const double ratio_err_ppm = (st.ratio / truth - 1.0) * 1e6;
+        const double mean = sp->ratio_n ? sp->ratio_sum / (double)sp->ratio_n : 0.0;
+        const double ratio_err_ppm = (mean / truth - 1.0) * 1e6;
         const double rms = sp->n ? sqrt(sp->sumsq / (double)sp->n) : 0.0;
-        printf("  port %s -> %s: ratio %.8f (true %.8f, off by %.2f ppm, steering %+.1f ppm)\n", w->name, r->name,
-               st.ratio, truth, ratio_err_ppm, st.correction_ppm);
+        printf("  port %s -> %s: mean ratio %.8f (true %.8f, off by %.3f ppm; furthest %.1f ppm; steering %+.1f ppm)\n",
+               w->name, r->name, mean, truth, ratio_err_ppm, sp->ratio_worst_ppm, st.correction_ppm);
         printf("    fill %.2f ms, target %.2f ms, least left after a read %.2f ms, underruns %llu, overruns %llu, resyncs %llu, starts %llu\n",
                st.fill_ms, st.target_ms, sp->min_head, (unsigned long long)st.underruns, (unsigned long long)st.overruns,
                (unsigned long long)st.resyncs, (unsigned long long)st.primes);
@@ -194,11 +206,146 @@ static void run(scenario *s, double seconds) {
         }
         CHECK(sp->max_res < 2e-3, "clean continuous sine, worst sample error %.1e", sp->max_res);
         CHECK(fabs(rms / (AMP / sqrt(2.0)) - 1.0) < 0.01, "level right (rms %.4f)", rms);
-        CHECK(fabs(ratio_err_ppm) < 5.0, "ratio locked to the true clock ratio within 5 ppm");
+        CHECK(fabs(ratio_err_ppm) < 1.0, "on average the ratio is the true clock ratio within 1 ppm");
+        // 60 ppm is 0.1 cent: pitch wobble far below hearing (about 5 cents).
+        CHECK(sp->ratio_worst_ppm < 60.0, "and it never strays more than 60 ppm (0.1 cent) from it");
         CHECK(fabs(st.fill_ms - st.target_ms) < 0.5, "fill level on target");
         ar_port_destroy(sp->p);
     }
     printf("    (%.1f s of CPU for %.0f s of audio)\n", cpu, seconds);
+}
+
+// ---------------------------------------------------------------------------
+// The whole engine: three devices on their own clocks, each input routed to a
+// different device's output, so every path is exercised: follower -> master,
+// follower -> follower (resampled twice) and master -> follower. Optionally the
+// master stalls for a while and another device must take over the mix.
+
+typedef struct {
+    int src, dst;   // device whose input carries the sine, device whose output we check
+    double freq;
+    double phase;
+    double prev[2];
+    int have;
+    double max_res;
+    uint64_t bad_after; // samples that failed the check outside the excused window
+    double last_bad;    // inside the excused window: when the output was last not yet clean
+} eng_path;
+
+static void run_engine(const char *name, double seconds, double stall_from, double stall_to) {
+    printf("\n%s  (%.0f simulated min)\n", name, seconds / 60.0);
+    sim_dev dev[3] = {
+        { "SSL", 48000, -30, 128, 0.0005, stall_from, stall_to },
+        { "Focusrite", 48000, +70, 128, 0.0005, 0, 0 },
+        { "Piano", 44100, +40, 512, 0.0005, 0, 0 },
+    };
+    eng_path path[3] = {
+        { 1, 0, 523.25, 0, { 0 }, 0, 0, 0 }, // Focusrite in -> SSL out
+        { 2, 1, 659.25, 0, { 0 }, 0, 0, 0 }, // Piano in -> Focusrite out
+        { 0, 2, 783.99, 0, { 0 }, 0, 0, 0 }, // SSL in -> Piano out
+    };
+    ar_engine *e = ar_engine_create();
+    ar_engine_set_sample_rate(e, 48000);
+    for (int d = 0; d < 3; d++) {
+        dev[d].k = 0;
+        dev[d].t0 = urand() * 0.01;
+        schedule(&dev[d]);
+        ar_engine_set_device(e, d, (AudioObjectID)(10 + d), dev[d].rate, dev[d].block, d);
+        printf("    device %-10s %6.0f Hz %+6.0f ppm  block %4u%s\n", dev[d].name, dev[d].rate, dev[d].ppm, dev[d].block,
+               stall_to > stall_from && d == 0 ? "  (the master; stalls for a while)" : "");
+    }
+    for (int i = 0; i < 3; i++) {
+        ar_engine_set_input_map(e, i, 2, path[i].src, 0, path[i].src, 1);
+        ar_engine_set_output_map(e, i, 2, path[i].dst, 0, path[i].dst, 1);
+    }
+    ar_engine_start(e);
+    for (int i = 0; i < 3; i++) ar_engine_set_route(e, i, i, 1.0f);
+
+    static float inb[3][16384 * 2], outb[3][16384 * 2];
+    struct { AudioBufferList l; } in[3], out[3];
+    const double excuse = 2.0; // seconds after the stall in which gaps are expected
+    const clock_t began = clock();
+    for (;;) {
+        int di = 0;
+        for (int i = 1; i < 3; i++) if (dev[i].exec < dev[di].exec) di = i;
+        sim_dev *d = &dev[di];
+        const double t = ideal_time(d, d->k);
+        if (t > seconds) break;
+        const uint32_t n = d->block;
+        for (int i = 0; i < 3; i++) {
+            if (path[i].src != di) continue;
+            const double inc = 2.0 * M_PI * path[i].freq / d->rate;
+            for (uint32_t k = 0; k < n; k++) {
+                const float v = (float)(AMP * sin(path[i].phase));
+                inb[di][2 * k] = inb[di][2 * k + 1] = v;
+                path[i].phase = fmod(path[i].phase + inc, 2.0 * M_PI);
+            }
+        }
+        in[di].l = (AudioBufferList){ 1, { { 2, n * 2 * (UInt32)sizeof(float), inb[di] } } };
+        out[di].l = (AudioBufferList){ 1, { { 2, n * 2 * (UInt32)sizeof(float), outb[di] } } };
+        ar_engine_process(e, di, ns(t), &in[di].l, &out[di].l);
+
+        for (int i = 0; i < 3; i++) {
+            eng_path *p = &path[i];
+            if (p->dst != di) continue;
+            const sim_dev *w = &dev[p->src];
+            const double omega = 2.0 * M_PI * p->freq / w->rate * true_rate(w) / true_rate(d);
+            const double c2 = 2.0 * cos(omega);
+            const bool excused = t < WARMUP_S || (stall_to > stall_from && t >= stall_from && t < stall_to + excuse);
+            for (uint32_t k = 0; k < n; k++) {
+                const double y = outb[di][2 * k];
+                if (p->have >= 2) {
+                    const double res = fabs(y + p->prev[1] - c2 * p->prev[0]);
+                    if (!excused) {
+                        if (res > p->max_res) p->max_res = res;
+                        if (res > 2e-3) p->bad_after++;
+                    } else if (t >= WARMUP_S && (res > 2e-3 || (fabs(y) < 1e-6 && fabs(p->prev[0]) < 1e-6))) {
+                        p->last_bad = t; // gap, fade or glitch (two silent samples in a row): not back to normal yet
+                    }
+                }
+                p->prev[1] = p->prev[0];
+                p->prev[0] = y;
+                p->have++;
+            }
+        }
+        d->k++;
+        schedule(d);
+    }
+    const double cpu = (double)(clock() - began) / CLOCKS_PER_SEC;
+
+    const char *names[3] = { "SSL", "Focusrite", "Piano" };
+    for (int i = 0; i < 3; i++) {
+        printf("  %s in -> %s out: worst sample error %.1e, bad samples %llu", names[path[i].src], names[path[i].dst],
+               path[i].max_res, (unsigned long long)path[i].bad_after);
+        if (stall_to > stall_from)
+            printf(", back to normal %.0f ms after the stall began",
+                   path[i].last_bad > 0 ? (path[i].last_bad - stall_from) * 1000.0 : 0.0);
+        printf("\n");
+    }
+    uint64_t underruns = 0, overruns = 0;
+    for (int d = 0; d < 3; d++) {
+        ar_device_stats st;
+        ar_engine_take_device_stats(e, d, &st);
+        underruns += st.input.underruns + st.output.underruns;
+        overruns += st.input.overruns + st.output.overruns;
+        printf("    %-10s master %d  in: fill %.2f ms, %+.1f ppm, underruns %llu   out: fill %.2f ms, %+.1f ppm, underruns %llu\n",
+               names[d], st.is_master, st.input.fill_ms, st.input.correction_ppm, (unsigned long long)st.input.underruns,
+               st.output.fill_ms, st.output.correction_ppm, (unsigned long long)st.output.underruns);
+    }
+    bool clean = true;
+    for (int i = 0; i < 3; i++) clean = clean && path[i].bad_after == 0 && path[i].max_res < 2e-3;
+    if (stall_to > stall_from) {
+        CHECK(ar_engine_master_switches(e) == 1 && ar_engine_master(e) == 1,
+              "the Focusrite took over the mix when the SSL stalled, once (%llu switches)",
+              (unsigned long long)ar_engine_master_switches(e));
+        CHECK(clean, "every path is a clean, continuous sine again within %.0f s, for the rest of the run", excuse);
+    } else {
+        CHECK(underruns == 0 && overruns == 0, "no underruns or overruns anywhere");
+        CHECK(ar_engine_master_switches(e) == 0, "the master never moved");
+        CHECK(clean, "every path is a clean, continuous sine, every sample, after settling");
+    }
+    printf("    (%.1f s of CPU for %.0f s of audio)\n", cpu, seconds);
+    ar_engine_destroy(e);
 }
 
 // The glitch check must actually catch glitches: one dropped or repeated sample
@@ -252,6 +399,8 @@ int main(int argc, char **argv) {
           { { 1, 0, 300.0, 1 }, { 2, 0, 1500.0, 0 } } },
     };
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) run(&all[i], seconds);
+    run_engine("Whole engine: SSL master, Focusrite and 44.1 kHz piano, every path", seconds, 0, 0);
+    run_engine("Whole engine: the master stalls for 300 ms at 60 s", seconds, 60.0, 60.3);
 
     if (failures) {
         printf("\n%d FAILED\n", failures);

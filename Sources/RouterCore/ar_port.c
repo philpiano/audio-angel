@@ -57,6 +57,9 @@ struct ar_port {
     int state;
     double margin, target, high; // frames, writer domain
     double lp, integ, ratio;
+    // Audio inside the resampler, in input frames: what it was fed minus what
+    // its output used up. Part of the delay, so part of the fill level.
+    double fed, used;
     uint32_t fade_pos, fade_len;
     float last[MAX_CH];
 
@@ -205,7 +208,12 @@ static bool snapshot(ar_port *p, uint64_t *w, uint64_t *t) {
 
 void ar_port_restart(ar_port *p) {
     if (!p) return;
-    p->state = AR_PORT_PRIMING; // the next read waits for fresh audio and drops the rest
+    // Forget everything queued so far (it may be stale by any amount), then wait
+    // for fresh audio. The control loop keeps what it learned about the drift.
+    uint64_t w, t;
+    snapshot(p, &w, &t);
+    atomic_store_explicit(&p->r, w, REL);
+    p->state = AR_PORT_PRIMING;
     atomic_store_explicit(&p->s_state, AR_PORT_PRIMING, RLX);
 }
 
@@ -216,6 +224,7 @@ static uint64_t cut_to_target(ar_port *p, uint64_t w, uint64_t r, double fc) {
     if (drop > fill) drop = fill;
     if (drop > 0.0) r += (uint64_t)drop;
     src_reset(p->src);
+    p->fed = p->used = 0.0;
     p->fade_pos = 0;
     p->lp = p->target;
     return r;
@@ -247,6 +256,8 @@ static uint32_t run_src(ar_port *p, uint64_t w, uint64_t *rp, uint32_t n) {
         if (src_process(p->src, &d) != 0) break;
         r += (uint64_t)d.input_frames_used;
         produced += (uint32_t)d.output_frames_gen;
+        p->fed += (double)d.input_frames_used;
+        p->used += (double)d.output_frames_gen / p->ratio;
         if (d.input_frames_used == 0 && d.output_frames_gen == 0) break;
     }
     *rp = r;
@@ -263,15 +274,23 @@ static bool read_chunk(ar_port *p, float *const *dst, const uint32_t *stride, ui
     // The ring fills in bursts, one writer block at a time. Adding the audio the
     // writer has captured since its last block gives a fill level that moves
     // smoothly, without the saw-tooth, so the loop sees only the real drift.
+    // If the writer's latest block is stamped after our own cycle (we ran late),
+    // the difference counts the other way: that audio is ahead of us.
     double fc = (double)(w - r);
+    if (p->state == AR_PORT_RUNNING) fc += p->fed - p->used;
     double since = -1.0;
     if (timed && t != 0) {
-        since = now_ns > t ? (double)(now_ns - t) * 1e-9 : 0.0;
+        since = now_ns >= t ? (double)(now_ns - t) * 1e-9 : -(double)(t - now_ns) * 1e-9;
         double el = since;
         const double cap_el = 1.5 * (double)p->wr_block / p->wr_rate;
         if (el > cap_el) el = cap_el;
+        if (el < -cap_el) el = -cap_el;
         fc += el * p->wr_rate;
     }
+    // Later than a block plus all the jitter we allow for: the writer has stopped
+    // (unplugged, stalled), which says nothing about drift or jitter.
+    const double late_s = 1.5 * (double)p->wr_block / p->wr_rate + p->margin / p->wr_rate;
+    const bool writer_alive = since > -1.0 && since <= (late_s < WRITER_GONE_S ? late_s : WRITER_GONE_S);
     const double dt = (double)n / p->rd_rate;
 
     uint32_t produced = 0;
@@ -291,14 +310,18 @@ static bool read_chunk(ar_port *p, float *const *dst, const uint32_t *stride, ui
 
     if (p->state == AR_PORT_RUNNING) {
         // PI loop: too full -> read faster (lower ratio), too empty -> slower.
-        p->lp += (1.0 - exp(-dt / LP_TAU_S)) * (fc - p->lp);
-        const double e = (p->lp - p->target) / p->wr_rate;
-        double corr = KP * e + p->integ;
-        if (fabs(corr) < MAX_CORR) p->integ += KI * e * dt; // no wind-up while saturated
-        if (corr > MAX_CORR) corr = MAX_CORR;
-        if (corr < -MAX_CORR) corr = -MAX_CORR;
-        p->ratio = p->nominal * (1.0 - corr);
-        st_d(&p->s_corr, corr * 1e6);
+        // While the writer is silent the fill only says it is gone, nothing about
+        // drift: hold the ratio, so it resumes exactly where it was.
+        if (writer_alive) {
+            p->lp += (1.0 - exp(-dt / LP_TAU_S)) * (fc - p->lp);
+            const double e = (p->lp - p->target) / p->wr_rate;
+            double corr = KP * e + p->integ;
+            if (fabs(corr) < MAX_CORR) p->integ += KI * e * dt; // no wind-up while saturated
+            if (corr > MAX_CORR) corr = MAX_CORR;
+            if (corr < -MAX_CORR) corr = -MAX_CORR;
+            p->ratio = p->nominal * (1.0 - corr);
+            st_d(&p->s_corr, corr * 1e6);
+        }
 
         fading = p->fade_pos < p->fade_len;
         produced = run_src(p, w, &r, n);
@@ -307,7 +330,6 @@ static bool read_chunk(ar_port *p, float *const *dst, const uint32_t *stride, ui
             // Ran dry while the writer was alive: the jitter was bigger than
             // allowed for, so allow more from now on. A writer that has gone away
             // (unplugged, stalled) says nothing about jitter.
-            const bool writer_alive = since >= 0.0 && since < WRITER_GONE_S;
             if (writer_alive && p->margin < MARGIN_MAX_S * p->wr_rate) {
                 p->margin += MARGIN_STEP_S * p->wr_rate;
                 if (p->margin > MARGIN_MAX_S * p->wr_rate) p->margin = MARGIN_MAX_S * p->wr_rate;
