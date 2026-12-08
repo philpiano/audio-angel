@@ -16,6 +16,15 @@ OBJ="$OUT/obj"
 APP="$OUT/Audio Angel.app"
 mkdir -p "$OBJ"
 
+echo "› Compiling libsamplerate (C, vendored)"
+LSR_OBJS=()
+for f in samplerate src_sinc src_linear src_zoh; do
+    clang -std=c11 -O2 -target "$TARGET" -DHAVE_CONFIG_H -DNDEBUG \
+        -I Sources/SampleRate -I Sources/SampleRate/include \
+        -c "Sources/SampleRate/$f.c" -o "$OBJ/lsr_$f.o"
+    LSR_OBJS+=("$OBJ/lsr_$f.o")
+done
+
 echo "› Compiling the real-time engine (C)"
 clang -std=c11 -O2 -Wall -Wextra -Werror -target "$TARGET" \
     -I Sources/RouterCore/include \

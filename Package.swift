@@ -8,6 +8,12 @@ let package = Package(
         .executable(name: "AudioAngel", targets: ["AudioAngel"]),
     ],
     targets: [
+        // libsamplerate, vendored (BSD 2-clause). Only the fastest sinc converter is built.
+        .target(
+            name: "SampleRate",
+            exclude: ["COPYING", "README.md"],
+            cSettings: [.define("HAVE_CONFIG_H"), .define("NDEBUG")]
+        ),
         // Real-time mixing engine. Plain C: no allocation, no locks, no Swift runtime on the audio thread.
         .target(
             name: "RouterCore",
