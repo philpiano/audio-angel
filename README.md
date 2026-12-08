@@ -251,6 +251,7 @@ audio thread, so recording can't cause a dropout.
 ```bash
 ./build.sh test                                               # engine tests + short drift simulation (no hardware)
 build/obj/DriftSim --hours 3                                  # the drift simulation as a 3-hour soak (~30 min of CPU)
+# and on your own devices: docs/TESTING.md (soak, unplug/replug, rate changes)
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --list-devices
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --probe      # silent run on the speakers
 "build/Audio Angel.app/Contents/MacOS/AudioAngel" --probe --log DIR  # and check the log explains a forced restart
