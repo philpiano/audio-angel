@@ -17,6 +17,7 @@ let package = Package(
         // Real-time mixing engine. Plain C: no allocation, no locks, no Swift runtime on the audio thread.
         .target(
             name: "RouterCore",
+            dependencies: ["SampleRate"],
             linkerSettings: [.linkedFramework("CoreAudio")]
         ),
         // SwiftUI app + Core Audio device/aggregate management.
@@ -32,6 +33,11 @@ let package = Package(
         // Deterministic tests for the mixing engine (runs without any audio hardware).
         .executableTarget(
             name: "RouterCoreSelfTest",
+            dependencies: ["RouterCore"]
+        ),
+        // Clock-drift soak test for the resampling ports (simulated devices, no hardware).
+        .executableTarget(
+            name: "DriftSim",
             dependencies: ["RouterCore"]
         ),
     ]

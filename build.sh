@@ -26,23 +26,36 @@ for f in samplerate src_sinc src_linear src_zoh; do
 done
 
 echo "› Compiling the real-time engine (C)"
-clang -std=c11 -O2 -Wall -Wextra -Werror -target "$TARGET" \
-    -I Sources/RouterCore/include \
-    -c Sources/RouterCore/router_core.c -o "$OBJ/router_core.o"
+ENGINE_OBJS=()
+for f in Sources/RouterCore/*.c; do
+    o="$OBJ/$(basename "$f" .c).o"
+    clang -std=c11 -O2 -Wall -Wextra -Werror -target "$TARGET" \
+        -I Sources/RouterCore/include -I Sources/SampleRate/include \
+        -c "$f" -o "$o"
+    ENGINE_OBJS+=("$o")
+done
+ENGINE_OBJS+=("${LSR_OBJS[@]}")
 
 echo "› Engine self-test"
 clang -std=c11 -O2 -Wall -target "$TARGET" \
     -I Sources/RouterCore/include \
-    Sources/RouterCoreSelfTest/main.c "$OBJ/router_core.o" \
+    Sources/RouterCoreSelfTest/main.c "${ENGINE_OBJS[@]}" \
     -framework CoreAudio -o "$OBJ/RouterCoreSelfTest"
 "$OBJ/RouterCoreSelfTest"
+
+echo "› Clock-drift simulation (short run; DriftSim --hours 3 for a soak)"
+clang -std=c11 -O2 -Wall -Wno-missing-field-initializers -target "$TARGET" \
+    -I Sources/RouterCore/include \
+    Sources/DriftSim/main.c "${ENGINE_OBJS[@]}" \
+    -framework CoreAudio -o "$OBJ/DriftSim"
+"$OBJ/DriftSim" --hours 0.05 | grep -E "FAIL|passed|^[A-Z]"
 
 [ "${1:-}" = "test" ] && exit 0
 
 echo "› Compiling the app (Swift)"
 swiftc -O -parse-as-library -target "$TARGET" \
     -I Sources/RouterCore/include \
-    Sources/AudioAngel/*.swift "$OBJ/router_core.o" \
+    Sources/AudioAngel/*.swift "${ENGINE_OBJS[@]}" \
     -framework CoreAudio -framework AVFoundation -framework AppKit -framework SwiftUI \
     -o "$OBJ/AudioAngel"
 
