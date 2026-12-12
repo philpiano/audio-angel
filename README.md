@@ -236,6 +236,7 @@ editor and easy to analyse. Every line has `t` (time, to the millisecond), `s`
 | `audio_stopped` / `audio_resumed` | When sound stopped, why, and **how long it was silent**, measured on the audio thread's own clock |
 | `set_device_rate`, `engine_started` (with the clock ranking), `rebuild_failed` | Each step of a restart and how long it took |
 | `device_detached`, `device_attached`, `device_silent` | One device leaving or (re)joining, and why, while the rest kept playing |
+| `device_attach_retry`, `device_attach_gave_up` | A device that couldn't be restarted, tried again a second later (up to 3 times) |
 | `clock_moved`, `device_stalled`, `clock_ranks` | The clock moving to another device (from, to, how long the old one had been silent), any device pausing for more than 50 ms, and the updated clock preference |
 | `heartbeat` (every 2 s) | Mixes on time, the longest gap between them, each strip's peak level and any stretch of exact digital silence, clips, dropouts, and per device: callbacks, stalls, longest gap, and for each of its buffers the fill level against target, the ppm of correction, the least headroom left, underruns, overruns and restarts |
 | `overload`, `watchdog_no_callbacks` | Missed audio deadlines and stalls |

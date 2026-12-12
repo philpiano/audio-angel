@@ -157,6 +157,10 @@ void ar_engine_process(ar_engine *e, int dev, uint64_t now_ns, const AudioBuffer
 // Prepares, then starts every present device. Succeeds if at least one device
 // runs; the others report their own error below and stay silent.
 OSStatus ar_engine_start(ar_engine *e);
+// For tests: everything ar_engine_start does (and attach/detach afterwards) except
+// talking to the hardware, so device IDs are never handed to Core Audio. The
+// test then drives ar_engine_process itself.
+OSStatus ar_engine_start_simulated(ar_engine *e);
 OSStatus ar_engine_stop(ar_engine *e);
 bool ar_engine_is_running(ar_engine *e);
 OSStatus ar_engine_device_start_status(ar_engine *e, int dev);

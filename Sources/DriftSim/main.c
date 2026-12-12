@@ -258,7 +258,7 @@ static void run_engine(const char *name, double seconds, double stall_from, doub
         ar_engine_set_input_map(e, i, 2, path[i].src, 0, path[i].src, 1);
         ar_engine_set_output_map(e, i, 2, path[i].dst, 0, path[i].dst, 1);
     }
-    ar_engine_start(e);
+    ar_engine_start_simulated(e); // the device IDs above are made up: keep them away from Core Audio
     for (int i = 0; i < 3; i++) ar_engine_set_route(e, i, i, 1.0f);
 
     static float inb[3][16384 * 2], outb[3][16384 * 2];
@@ -393,6 +393,9 @@ int main(int argc, char **argv) {
           { { "Focusrite", 48000, +100, 128, J, 0, 0 }, { "Piano", 44100, -100, 256, J, 0, 0 },
             { "BlackHole", 48000, 0, 512, J, 0, 0 } },
           { { 1, 0, 523.25, 0 }, { 0, 1, 659.25, 0 }, { 2, 0, 880.0, 0 }, { 0, 2, 1046.5, 0 } } },
+        { "The largest buffer offered (1024) on both sides, 44.1 into 48 kHz", 2, 2,
+          { { "Piano", 44100, -80, 1024, J, 0, 0 }, { "SSL", 48000, +40, 1024, J, 0, 0 } },
+          { { 0, 1, 1111.0, 0 }, { 1, 0, 2222.0, 0 } } },
         { "Fault: the piano disappears for 2 s; the loopback must not notice", 3, 2,
           { { "Focusrite", 48000, +20, 128, J, 0, 0 }, { "Piano", 44100, -50, 512, J, 120.0, 122.0 },
             { "BlackHole", 48000, 0, 512, J, 0, 0 } },

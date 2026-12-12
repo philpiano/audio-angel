@@ -277,7 +277,7 @@ static md_rig md_make(int ndev, double rate2) {
         ar_engine_set_input_map(r.e, d, 2, d, 0, d, 1);
         ar_engine_set_output_map(r.e, d, 2, d, 0, d, 1);
     }
-    ar_engine_start(r.e); // no hardware here: the engine just becomes "running"
+    ar_engine_start_simulated(r.e); // "running", but the IDs above never reach Core Audio
     return r;
 }
 
@@ -304,6 +304,11 @@ static void test_devices(void) {
     printf("several devices\n");
     {
         md_rig r = md_make(2, 48000);
+        // With a real start these made-up IDs would go to Core Audio, fail (or
+        // worse, hit a real device) and leave nothing running.
+        CHECK(ar_engine_is_running(r.e) && ar_engine_device_start_status(r.e, 0) == noErr
+              && ar_engine_device_start_status(r.e, 1) == noErr,
+              "a simulated start runs every device without touching the hardware");
         CHECK(ar_engine_master(r.e) == 0, "the best-ranked device runs the mix");
         fill(r.in[0], 0, 0, 0.2f); fill(r.in[0], 0, 1, 0.2f);
         fill(r.in[1], 0, 0, 0.3f); fill(r.in[1], 0, 1, 0.3f);

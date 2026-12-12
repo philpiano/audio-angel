@@ -22,7 +22,8 @@
 #define SRC_RESERVE_FRAMES 64
 // Cut the fill back if it runs this far over target (the reader stalled).
 #define HIGH_EXTRA_S 0.050
-// A writer silent for this long has gone away; running dry then is not jitter.
+// A writer silent for this long (or 1.5 blocks plus the jitter margin, if longer)
+// has gone away; running dry then is not jitter.
 #define WRITER_GONE_S 0.020
 
 // Control loop. Fill error e is in seconds of audio; the loop steers the ratio
@@ -287,10 +288,12 @@ static bool read_chunk(ar_port *p, float *const *dst, const uint32_t *stride, ui
         if (el < -cap_el) el = -cap_el;
         fc += el * p->wr_rate;
     }
-    // Later than a block plus all the jitter we allow for: the writer has stopped
-    // (unplugged, stalled), which says nothing about drift or jitter.
+    // Later than a block plus all the jitter we allow for (and never less than
+    // WRITER_GONE_S): the writer has stopped (unplugged, stalled), which says
+    // nothing about drift or jitter. A writer's normal gap is one block, which at
+    // 1024 frames is longer than WRITER_GONE_S, so that can only be a floor.
     const double late_s = 1.5 * (double)p->wr_block / p->wr_rate + p->margin / p->wr_rate;
-    const bool writer_alive = since > -1.0 && since <= (late_s < WRITER_GONE_S ? late_s : WRITER_GONE_S);
+    const bool writer_alive = since > -1.0 && since <= fmax(late_s, WRITER_GONE_S);
     const double dt = (double)n / p->rd_rate;
 
     uint32_t produced = 0;

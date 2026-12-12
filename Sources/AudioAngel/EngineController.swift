@@ -166,6 +166,10 @@ final class EngineController {
     /// back, clock moves), so each is counted once.
     private var reportedGlitches: UInt64 = 0
     private var lastDeviceRestart: [String: Date] = [:]
+    /// Failed attaches in a row, per device. A failure leaves the device stopped,
+    /// and nothing else would try again until it was unplugged and replugged.
+    private var attachFailures: [String: Int] = [:]
+    static let attachRetries = 3
 
     private let statusLock = NSLock()
     private var statusSnapshot = EngineStatus()
@@ -571,6 +575,7 @@ final class EngineController {
 
     private func teardown(reason: String) {
         generation += 1
+        attachFailures = [:]
         for list in deviceListeners.values { list.forEach(remove) }
         deviceListeners = [:]
         if ar_engine_is_running(core) {
@@ -711,8 +716,10 @@ final class EngineController {
         guard s == noErr else {
             graph?.attached[uid] = nil
             refreshStatus()
+            retryAttach(uid, setRate: setRate, reason: reason)
             return
         }
+        attachFailures[uid] = nil
         graph?.attached[uid] = d.objectID
         graph?.rates[uid] = rate
         graph?.blocks[uid] = frames
@@ -723,6 +730,26 @@ final class EngineController {
         }
         installListeners(for: uid, d)
         refreshStatus()
+    }
+
+    /// The engine refused to (re)start a device, e.g. its mix was busy for too long
+    /// or Core Audio said no. Try again a few times, a second apart, unless the
+    /// engine is rebuilt or the device comes back some other way meanwhile.
+    private func retryAttach(_ uid: String, setRate: Bool, reason: String) {
+        let tries = attachFailures[uid, default: 0] + 1
+        attachFailures[uid] = tries
+        let name = graph?.names[uid] ?? uid
+        guard tries <= Self.attachRetries else {
+            log.event("device_attach_gave_up", ["device": name, "tries": tries - 1, "reason": reason])
+            attachFailures[uid] = nil
+            return
+        }
+        log.event("device_attach_retry", ["device": name, "try": tries, "in_s": 1, "reason": reason])
+        let gen = generation
+        hal.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, gen == self.generation, self.graph?.attached[uid] == nil else { return }
+            self.attach(uid, setRate: setRate, reason: "retry \(tries) of \(Self.attachRetries): \(reason)")
+        }
     }
 
     private func sampleRateChanged(_ uid: String, _ object: AudioObjectID, _ name: String, _ gen: Int) {

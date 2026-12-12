@@ -114,6 +114,7 @@ struct ar_engine {
     _Atomic uint32_t out_max_zero_run[AR_MAX_OUTPUTS];
 
     _Atomic bool running;
+    bool simulated; // started by ar_engine_start_simulated: never touches the hardware
 };
 
 // Portable clock: host ticks and nanoseconds.

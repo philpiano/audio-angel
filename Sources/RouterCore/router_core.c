@@ -934,9 +934,28 @@ static void move_master_off(ar_engine *e, int d) {
     }
 }
 
-OSStatus ar_engine_start(ar_engine *e) {
+// The only way the core reaches the hardware. A simulated engine (tests) never
+// does, so made-up device IDs can't reach Core Audio.
+static OSStatus start_hw(ar_engine *e, int d) {
+    if (e->simulated) {
+        e->dev[d].hal_running = true;
+        return noErr;
+    }
+    return ar_hal_start_device(e, d);
+}
+
+static void stop_hw(ar_engine *e, int d) {
+    if (e->simulated) {
+        e->dev[d].hal_running = false;
+        return;
+    }
+    ar_hal_stop_device(e, d);
+}
+
+static OSStatus start_engine(ar_engine *e, bool simulated) {
     if (atomic_load(&e->running)) return kAudioHardwareIllegalOperationError;
     if (!ar_engine_prepare(e)) return kAudioHardwareIllegalOperationError;
+    e->simulated = simulated;
     atomic_store(&e->first_cb_time, 0);
     atomic_store(&e->running, true); // before starting, so topology setters refuse
     OSStatus first_error = noErr;
@@ -945,7 +964,7 @@ OSStatus ar_engine_start(ar_engine *e) {
         ar_dev *dv = &e->dev[d];
         if (!present(dv)) continue;
         atomic_store(&dv->started_ns, ar_host_now_ns());
-        dv->start_status = ar_hal_start_device(e, d);
+        dv->start_status = start_hw(e, d);
         if (dv->start_status == noErr) {
             started++;
         } else {
@@ -963,11 +982,14 @@ OSStatus ar_engine_start(ar_engine *e) {
     return noErr;
 }
 
+OSStatus ar_engine_start(ar_engine *e) { return start_engine(e, false); }
+OSStatus ar_engine_start_simulated(ar_engine *e) { return start_engine(e, true); }
+
 OSStatus ar_engine_stop(ar_engine *e) {
     if (!atomic_load(&e->running)) return noErr;
     for (int d = 0; d < AR_MAX_DEVICES; d++) {
         atomic_store(&e->dev[d].active, false);
-        ar_hal_stop_device(e, d); // returns once its IOProc has finished
+        stop_hw(e, d); // returns once its IOProc has finished
     }
     atomic_store(&e->running, false);
     return noErr;
@@ -984,7 +1006,7 @@ OSStatus ar_engine_detach_device(ar_engine *e, int dev) {
     ar_dev *dv = &e->dev[dev];
     if (atomic_load(&e->master) == dev) move_master_off(e, dev);
     atomic_store(&dv->active, false);
-    ar_hal_stop_device(e, dev);
+    stop_hw(e, dev);
     wait_until_unused(e);
     return noErr;
 }
@@ -995,7 +1017,7 @@ OSStatus ar_engine_attach_device(ar_engine *e, int dev, AudioObjectID id, double
     if (!dv->declared) return kAudioHardwareIllegalOperationError;
     if (atomic_load(&e->master) == dev) move_master_off(e, dev);
     atomic_store(&dv->active, false);
-    ar_hal_stop_device(e, dev);
+    stop_hw(e, dev);
     if (!wait_until_unused(e)) return kAudioHardwareIllegalOperationError; // a mix is stuck; leave the old ports alone
 
     dv->id = id;
@@ -1013,7 +1035,7 @@ OSStatus ar_engine_attach_device(ar_engine *e, int dev, AudioObjectID id, double
     dv->prev_ns = 0;
     dv->out_epoch_seen = atomic_load(&e->epoch);
     atomic_store(&dv->active, true);
-    dv->start_status = ar_hal_start_device(e, dev);
+    dv->start_status = start_hw(e, dev);
     if (dv->start_status != noErr) {
         atomic_store(&dv->active, false);
         return dv->start_status;
